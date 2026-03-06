@@ -1,6 +1,7 @@
-import { Pin } from "@/api/keyplans";
-import { getTaskById, isTaskDone, JiraCustomField } from "@/api/task";
-import { User } from "@/hooks/useGetUsers";
+import type { Pin } from "@/api/keyplans";
+import type { JiraCustomField } from "@/api/task";
+import { getTaskById, isTaskDone } from "@/api/task";
+import type { User } from "@/hooks/useGetUsers";
 import { jsonParseWithFallback } from "@/utils";
 import { useQuery } from "@tanstack/react-query";
 import classNames from "classnames";
@@ -22,9 +23,10 @@ import {
   View,
 } from "react-native";
 import * as Progress from "react-native-progress";
+import AudioPlayer from "./AudioPlayer";
 import CustomCheckBox from "./CustomCheckBox";
 import CustomImagePreviewModal from "./CustomImagePreviewModal";
-import { TaskProps } from "./Task";
+import type { TaskProps } from "./Task";
 import { Box } from "./ui/box";
 import { Card } from "./ui/card";
 import { HStack } from "./ui/hstack";
@@ -166,6 +168,17 @@ const TaskInChat = ({
   // Check if this task has a pin (from camera photo with pin)
   const pinData = messageData?.pin as Pin | undefined;
   const hasPin = !!pinData;
+  // Check if this task has a voice file (from camera photo with voice caption)
+  const voiceFile = messageData?.voiceFile as
+    | {
+        url?: string;
+        uri?: string;
+        object_key?: string;
+        durationMillis?: number;
+      }
+    | undefined;
+  const voiceFileUri = voiceFile?.url || voiceFile?.uri;
+  const hasVoiceFile = !!voiceFileUri;
   // Track if we have object_key but no S3 URLs (image still processing)
   const objectKey = (messageData?.object_key || messageData?.s3ObjectKey) as
     | string
@@ -263,6 +276,13 @@ const TaskInChat = ({
               {messageText}
               {isEdited && t("channelMessage.editedPostfix", " (edited)")}
             </Text>
+            {/* Voice playback if voice file exists */}
+            {hasVoiceFile && (
+              <Box className="mt-2">
+                <Box className="h-[1px] bg-[#00000020] my-1" />
+                <AudioPlayer audioUrl={voiceFileUri} />
+              </Box>
+            )}
           </Box>
         )}
         <Card
@@ -410,6 +430,14 @@ const TaskInChat = ({
               <Box className="flex-row items-center justify-center gap-2">
                 <ActivityIndicator size="small" color="#000000E0" />
               </Box>
+            </Box>
+          )}
+
+          {/* Voice playback if voice file exists */}
+          {hasVoiceFile && (
+            <Box className="mt-2">
+              <Box className="h-[1px] bg-[#00000020] my-1" />
+              <AudioPlayer audioUrl={voiceFileUri} />
             </Box>
           )}
         </Box>

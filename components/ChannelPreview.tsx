@@ -1,3 +1,4 @@
+import { tailwindColors } from "@/constants/Colors";
 import useGetCurrentUser from "@/hooks/react-query/useGetCurrentUser";
 import { channelListState } from "@/recoil/channelListState";
 import { draftChannelsState } from "@/recoil/draftState";
@@ -5,16 +6,12 @@ import { languageState } from "@/recoil/languageAtom";
 import { generateGroupChannelTitle } from "@/utils";
 import { renderChannelAvatar } from "@/utils/channelAvatar";
 import DraftManager from "@/utils/draftManager";
-import { tailwindColors } from "@/constants/Colors";
-import { GroupChannel } from "@sendbird/chat/groupChannel";
+import { formatMessageTimestamp } from "@/utils/formatMessageTimestamp";
+import { Ionicons } from "@expo/vector-icons";
+import type { GroupChannel } from "@sendbird/chat/groupChannel";
 import { Avatar } from "@sendbird/uikit-react-native-foundation";
-import {
-  getMessageType,
-  isVoiceMessage,
-  SendbirdFileMessage,
-} from "@sendbird/uikit-utils";
-import { Lock } from "lucide-react-native";
-import moment from "moment";
+import type { SendbirdFileMessage } from "@sendbird/uikit-utils";
+import { getMessageType, isVoiceMessage } from "@sendbird/uikit-utils";
 import { useEffect, useMemo } from "react";
 import { StyleSheet, TouchableOpacity } from "react-native";
 import { useRecoilValue, useSetRecoilState } from "recoil";
@@ -27,19 +24,30 @@ import { Text } from "./ui/text";
 import { VStack } from "./ui/vstack";
 
 const styles = StyleSheet.create({
-  privateBadge: {
-    position: "absolute",
-    left: 2,
-    top: -4,
+  publicBadge: {
+    position: "relative",
     zIndex: 10,
-    width: 20,
-    height: 20,
+    width: 18,
+    height: 18,
     borderRadius: 999,
-    borderWidth: 1,
-    borderColor: tailwindColors.typography.gray,
-    backgroundColor: tailwindColors.background.white,
+    // borderWidth: 2,
+    borderColor: tailwindColors.background.white,
+    backgroundColor: tailwindColors.badge.goldBadge,
     alignItems: "center",
     justifyContent: "center",
+  },
+  publicBadgeContainer: {
+    position: "absolute",
+    left: -2,
+    // top: -6,
+    bottom: -4,
+    zIndex: 10,
+    width: 22,
+    height: 22,
+    borderRadius: 999,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: tailwindColors.background.white,
   },
 });
 
@@ -95,44 +103,74 @@ export const ChatPreview = ({
   }, [channel.url]);
 
   const renderAvatar = () => {
-    return renderChannelAvatar(channel, userId);
+    return renderChannelAvatar(channel, userId, "lg");
   };
 
   return (
     <HStack className="gap-3 items-center overflow-hidden">
       <Box className="relative">
         {renderAvatar()}
-        {isPrivateGroup && (
-          <Box style={styles.privateBadge}>
-            <Lock size={12} color={tailwindColors.typography.gray} />
+        {isPrivateGroup || (
+          <Box style={styles.publicBadgeContainer}>
+            <Box style={styles.publicBadge}>
+              <Ionicons
+                name="megaphone"
+                size={12}
+                color={tailwindColors.background.white}
+              />
+            </Box>
           </Box>
         )}
       </Box>
 
-      <VStack className="flex-1">
-        <HStack className="flex-1 items-start">
-          <Box className="flex-1 gap-2">
-            <Box className="flex-1 pr-2">
-              <Text
-                size="lg"
-                className="text-primary-500 font-semibold w-full flex-1"
-                numberOfLines={1}
-                ellipsizeMode="tail"
-              >
-                {headerTitle}
-              </Text>
-            </Box>
-            {draftText && draftText.trim() ? (
-              <Text
-                className="text-primary-200 w-full flex-1 max-w-[100%]"
-                isTruncated={true}
-                numberOfLines={2}
-              >
-                {draftText}
-              </Text>
-            ) : lastMessage ? (
-              <HStack className="items-center gap-1 flex-1">
-                {(() => {
+      <VStack className="flex-1 overflow-hidden">
+        {/* Row 1: title + timestamp */}
+        <HStack className="items-center justify-between">
+          <Text
+            size="lg"
+            className="text-primary-500 flex-1 pr-2 max-w-[80%]"
+            style={{ fontFamily: "GeistSemiBold" }}
+            numberOfLines={1}
+            ellipsizeMode="tail"
+          >
+            {headerTitle}
+          </Text>
+          <Text className="text-primary-50 font-normal" size="md">
+            {formatMessageTimestamp(channel.lastMessage?.createdAt)}
+          </Text>
+        </HStack>
+
+        {/* Row 2: last message + badge */}
+        <HStack className="items-start mt-0">
+          {/*
+            Phantom text sets the container height to exactly 2 lines using real
+            font metrics, so it scales automatically with the user's font size.
+            The actual message content overlays it via absolute positioning.
+          */}
+          <Box
+            className="flex-1 overflow-hidden"
+            style={{ position: "relative" }}
+          >
+            <Text
+              className="text-primary-50"
+              numberOfLines={2}
+              style={{ opacity: 0 }}
+              accessibilityElementsHidden={true}
+              importantForAccessibility="no-hide-descendants"
+            >
+              {"\u00A0\n\u00A0"}
+            </Text>
+            <Box style={{ position: "absolute", top: 0, left: 0, right: 0 }}>
+              {draftText && draftText.trim() ? (
+                <Text
+                  className="text-primary-50 font-normal w-full max-w-[100%]"
+                  isTruncated={true}
+                  numberOfLines={2}
+                >
+                  {draftText}
+                </Text>
+              ) : lastMessage ? (
+                (() => {
                   const lastMsg = channel?.lastMessage;
                   const senderName =
                     lastMsg &&
@@ -142,7 +180,6 @@ export const ChatPreview = ({
                         : lastMsg.sender?.nickname
                       : undefined;
 
-                  // Check if last message is a voice message or image
                   const isVoice = lastMsg ? isVoiceMessage(lastMsg) : false;
                   const isImage =
                     lastMsg && lastMsg.isFileMessage()
@@ -155,23 +192,19 @@ export const ChatPreview = ({
                     lastMsg.isFileMessage()
                   ) {
                     const fileMsg = lastMsg as SendbirdFileMessage;
-                    // SOURCE OF TRUTH: Remove file extension from display name
-                    // File names include extensions (e.g., "🎤 Voice Message (0:03).m4a")
-                    // but we remove them here for cleaner display in chat previews and notifications
                     const messageName = fileMsg.name || fileMsg.message || "";
-                    // Remove file extension if present (matches .ext at end of string)
                     const displayName = messageName.replace(/\.[^.]+$/, "");
 
                     return (
                       <HStack className="items-center gap-1 flex-1">
                         <Text
-                          className="text-primary-200 flex-shrink-0"
+                          className="text-primary-50 font-normal flex-shrink-0"
                           isTruncated={false}
                         >
                           {senderName ? `${senderName}: ` : ""}
                         </Text>
                         <Text
-                          className="text-primary-200 flex-1 max-w-[100%]"
+                          className="text-primary-50 font-normal flex-1 max-w-[95%]"
                           isTruncated={true}
                           numberOfLines={2}
                         >
@@ -183,7 +216,7 @@ export const ChatPreview = ({
 
                   return (
                     <Text
-                      className="text-primary-200 w-full flex-1 max-w-[100%]"
+                      className="text-primary-50 font-normal w-full max-w-[95%]"
                       isTruncated={true}
                       numberOfLines={2}
                     >
@@ -192,22 +225,19 @@ export const ChatPreview = ({
                         : lastMessage}
                     </Text>
                   );
-                })()}
-              </HStack>
-            ) : (
-              <Text
-                className="text-primary-200 w-full flex-1 max-w-[100%]"
-                isTruncated={true}
-                numberOfLines={2}
-              >
-                No messages yet
-              </Text>
-            )}
+                })()
+              ) : (
+                <Text
+                  className="text-primary-50 font-normal w-full max-w-[95%]"
+                  isTruncated={true}
+                  numberOfLines={2}
+                >
+                  No messages yet
+                </Text>
+              )}
+            </Box>
           </Box>
-          <VStack className="justify-start items-end gap-2">
-            <Text className="text-primary-200">
-              {moment(channel.lastMessage?.createdAt).format("hh:mm A")}
-            </Text>
+          <Box className="ml-2">
             {draftText && draftText.trim() ? (
               <Box className="rounded-full px-2 py-0.5 bg-info-0">
                 <Text className="text-info-500" size="md">
@@ -217,15 +247,19 @@ export const ChatPreview = ({
             ) : (
               !!channel.unreadMessageCount && (
                 <Box className="rounded-full w-[22] h-[22] bg-tertiary-0 justify-center items-center">
-                  <Text className=" color-typography-white" size="sm">
+                  <Text className="color-typography-white" size="sm">
                     {channel.unreadMessageCount}
                   </Text>
                 </Box>
               )
             )}
-          </VStack>
+          </Box>
         </HStack>
-        <Divider className="mt-4" />
+
+        <Divider
+          className="mt-3"
+          style={{ backgroundColor: "#E7E6E6", height: 1 }}
+        />
       </VStack>
     </HStack>
   );

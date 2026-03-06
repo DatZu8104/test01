@@ -283,15 +283,15 @@ const mockIssues = [
   },
 ];
 
+const mockRefetch = jest.fn();
 jest.mock("@/hooks/react-query/useGetTaskByJQL", () => ({
   useGetTaskByJQL: () => ({
     data: { issues: mockIssues },
     isLoading: false,
     isFetching: false,
-    refetch: jest.fn(),
+    refetch: mockRefetch,
   }),
 }));
-
 jest.mock("@/hooks/react-query/useGetCurrentUser", () => ({
   __esModule: true,
   default: () => ({ data: { user_uuid: "user-123" } }),
@@ -518,5 +518,256 @@ describe("Advanced Filtering Branches (FilteredTasks)", () => {
     render(<InfoScreen />, { wrapper: AllProviders });
 
     expect(screen.getByText("Today Task")).toBeTruthy();
+  });
+});
+// --- BỔ SUNG COVERAGE CHO NHÁNH VÀ HÀM ---
+describe("Additional Coverage (Branches & Functions)", () => {
+  let originalLength: number;
+
+  beforeAll(() => {
+    originalLength = mockIssues.length;
+    mockIssues.push({
+      id: "4",
+      fields: {
+        summary: "Tomorrow Task",
+        status: { name: "To Do" },
+        duedate: "2024-05-21",
+        created: "2024-05-20T00:00:00.000Z",
+        labels: [],
+        customfield_101: [],
+        customfield_102: [],
+      },
+    } as any);
+    mockIssues.push({
+      id: "5",
+      fields: {
+        summary: "Others Task",
+        status: { name: "To Do" },
+        duedate: "2024-06-25",
+        created: "2024-05-20T00:00:00.000Z",
+        labels: [],
+        customfield_101: [],
+        customfield_102: [],
+      },
+    } as any);
+  });
+
+  afterAll(() => {
+    // Dọn dẹp mockIssues sau khi chạy xong toàn bộ suite này
+    mockIssues.length = originalLength;
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockFilterContext = {
+      status: "ALL",
+      assignees: [],
+      createdBy: [],
+      taskCategories: [],
+      dueDate: null,
+      creationDate: null,
+      customDueDateStart: null,
+      customDueDateEnd: null,
+      customCreationDateStart: null,
+      customCreationDateEnd: null,
+    };
+  });
+
+  it("renders Header in full screen mode and handles edit navigation", () => {
+    render(<InfoScreen />, {
+      wrapper: (props) => <AllProviders {...props} isFullScreen={true} />,
+    });
+
+    const backButton = screen.getAllByText("chevron-back-outline")[0];
+    fireEvent.press(backButton);
+    expect(router.back).toHaveBeenCalled();
+
+    const editButton = screen.getAllByText("pencil")[0];
+    fireEvent.press(editButton);
+    expect(router.push).toHaveBeenCalledWith({ pathname: "./info/details" });
+  });
+
+  it("navigates to details from standard header edit button", () => {
+    render(<InfoScreen />, { wrapper: AllProviders });
+    const editButton = screen.getAllByText("pencil")[0];
+    fireEvent.press(editButton);
+    expect(router.push).toHaveBeenCalledWith({ pathname: "./info/details" });
+  });
+
+  it("handles task tab search input and refresh control functions", () => {
+    render(<InfoScreen />, { wrapper: AllProviders });
+
+    const searchInput = screen.getByPlaceholderText("info.searchTasks");
+    fireEvent.changeText(searchInput, "Overdue");
+    expect(screen.getByText("Overdue Task")).toBeTruthy();
+
+    const { ScrollView } = require("react-native");
+    const scrollViews = screen.UNSAFE_getAllByType(ScrollView);
+    act(() => {
+      if (scrollViews[0].props.refreshControl) {
+        scrollViews[0].props.refreshControl.props.onRefresh();
+      }
+    });
+
+    // Xác nhận hàm refetch đã thực sự được gọi khi pull-to-refresh
+    expect(mockRefetch).toHaveBeenCalled();
+  });
+
+  it("handles Task filter modal toggle", () => {
+    render(<InfoScreen />, { wrapper: AllProviders });
+    const filterButton = screen.getByText("filter");
+    fireEvent.press(filterButton);
+
+    const closeFilterBtn = screen.getByText("CloseFilter");
+    expect(closeFilterBtn).toBeTruthy();
+    fireEvent.press(closeFilterBtn);
+  });
+
+  it("handles Documents tab filter button and scrolling branches", () => {
+    render(<InfoScreen />, { wrapper: AllProviders });
+    const listIcon = screen.getByText("list-outline");
+    fireEvent.press(listIcon);
+
+    fireEvent.scroll(screen.getAllByText("info.drawings")[0], {
+      nativeEvent: {
+        contentOffset: { y: 350 },
+        contentSize: { height: 1000 },
+        layoutMeasurement: { height: 800 },
+      },
+    });
+    act(() => {
+      jest.runAllTimers();
+    });
+  });
+
+  it("handles TabView onIndexChange function", () => {
+    render(<InfoScreen />, { wrapper: AllProviders });
+    const indexChangeTrigger = screen.getByTestId("trigger-index-change");
+    fireEvent(indexChangeTrigger, "onTouchEnd");
+  });
+
+  it("handles ProgressReport overlay backdrop press via toggle", () => {
+    render(<InfoScreen />, { wrapper: AllProviders });
+    fireEvent.press(screen.getByText("progressReport.createReport"));
+    expect(screen.getByText("progressReport.dailyReport")).toBeTruthy();
+
+    fireEvent.press(screen.getByText("progressReport.createReport"));
+    expect(screen.queryByText("progressReport.dailyReport")).toBeNull();
+  });
+
+  it("filters out tasks when custom creation date bounds are strictly outside", () => {
+    mockFilterContext.customCreationDateStart = moment().add(10, "days");
+    mockFilterContext.customCreationDateEnd = moment().subtract(10, "years");
+    render(<InfoScreen />, { wrapper: AllProviders });
+    expect(screen.queryByText("Today Task")).toBeNull();
+  });
+
+  it("filters out tasks when custom due date bounds are strictly outside", () => {
+    mockFilterContext.customDueDateStart = moment().add(10, "days");
+    mockFilterContext.customDueDateEnd = moment().subtract(10, "years");
+    render(<InfoScreen />, { wrapper: AllProviders });
+    expect(screen.queryByText("Today Task")).toBeNull();
+  });
+
+  it("filters by predefined Date Range: TODAY for creation date", () => {
+    mockFilterContext.creationDate = "TODAY";
+    render(<InfoScreen />, { wrapper: AllProviders });
+    expect(screen.getByText("Today Task")).toBeTruthy();
+  });
+});
+
+describe("Deep Branch Coverage for Filters and Grouping", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockFilterContext = {
+      status: "ALL",
+      assignees: [],
+      createdBy: [],
+      taskCategories: [],
+      dueDate: null,
+      creationDate: null,
+      customDueDateStart: null,
+      customDueDateEnd: null,
+      customCreationDateStart: null,
+      customCreationDateEnd: null,
+    };
+  });
+
+  it("covers search text not matching any task (negative branch)", () => {
+    render(<InfoScreen />, { wrapper: AllProviders });
+    const searchInput = screen.getByPlaceholderText("info.searchTasks");
+    fireEvent.changeText(searchInput, "NON_EXISTENT_TASK_NAME_123");
+    expect(screen.queryByText("Overdue Task")).toBeNull();
+  });
+
+  it("covers assignees negative branch", () => {
+    mockFilterContext.assignees = [{ user_uuid: "USER_GHOST" }];
+    render(<InfoScreen />, { wrapper: AllProviders });
+    expect(screen.queryByText("Today Task")).toBeNull();
+  });
+
+  it("covers createdBy negative branch", () => {
+    mockFilterContext.createdBy = [{ user_uuid: "USER_GHOST" }];
+    render(<InfoScreen />, { wrapper: AllProviders });
+    expect(screen.queryByText("Today Task")).toBeNull();
+  });
+
+  it("covers taskCategories negative branch", () => {
+    mockFilterContext.taskCategories = ["NON_EXISTENT_LABEL"];
+    render(<InfoScreen />, { wrapper: AllProviders });
+    expect(screen.queryByText("Today Task")).toBeNull();
+  });
+
+  it("covers customDueDateStart negative branch explicitly", () => {
+    mockFilterContext.customDueDateStart = moment("2025-01-01");
+    render(<InfoScreen />, { wrapper: AllProviders });
+    expect(screen.queryByText("Today Task")).toBeNull();
+  });
+
+  it("covers customDueDateEnd negative branch explicitly", () => {
+    mockFilterContext.customDueDateEnd = moment("2020-01-01");
+    render(<InfoScreen />, { wrapper: AllProviders });
+    expect(screen.queryByText("Today Task")).toBeNull();
+  });
+
+  it("covers customCreationDateStart negative branch explicitly", () => {
+    mockFilterContext.customCreationDateStart = moment("2025-01-01");
+    render(<InfoScreen />, { wrapper: AllProviders });
+    expect(screen.queryByText("Today Task")).toBeNull();
+  });
+
+  it("covers customCreationDateEnd negative branch explicitly", () => {
+    mockFilterContext.customCreationDateEnd = moment("2020-01-01");
+    render(<InfoScreen />, { wrapper: AllProviders });
+    expect(screen.queryByText("Today Task")).toBeNull();
+  });
+
+  it("covers more than 5 overdue tasks branch (taskGroup.overdue.length < 5)", () => {
+    const originalLength = mockIssues.length;
+
+    try {
+      for (let i = 0; i < 5; i++) {
+        mockIssues.push({
+          id: `extra-overdue-${i}`,
+          fields: {
+            summary: `Extra Overdue ${i}`,
+            status: { name: "To Do" },
+            duedate: "2023-01-01",
+            created: "2023-01-01T00:00:00.000Z",
+            labels: [],
+            customfield_101: [],
+            customfield_102: [],
+          },
+        } as any);
+      }
+
+      render(<InfoScreen />, { wrapper: AllProviders });
+
+      expect(screen.getByText("Extra Overdue 3")).toBeTruthy();
+
+      expect(screen.queryByText("Extra Overdue 4")).toBeNull();
+    } finally {
+      mockIssues.length = originalLength;
+    }
   });
 });

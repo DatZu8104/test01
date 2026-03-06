@@ -2,6 +2,7 @@ import type { Keyplan, Pin } from "@/api/keyplans";
 import Logger from "@/api/Logger";
 import { uploadFileToS3 } from "@/api/s3";
 import type { Issue } from "@/api/task";
+import { speechToText } from "@/api/Transcriptions";
 import AnimatedKeyboardAvoidingView from "@/components/AnimatedKeyboardAvoidingView";
 import BottomSheet from "@/components/BottomSheet";
 import ConstructionMap from "@/components/ConstructionMap";
@@ -28,32 +29,35 @@ import { useGetTaskByJQL } from "@/hooks/react-query/useGetTaskByJQL";
 import { useCreatePin } from "@/hooks/react-query/usePinQuery";
 import useKeyboardHeight from "@/hooks/useKeyboardHeight";
 import { ZoomableImageView } from "@/local_packages/uikit-react-native/src/components/FileViewer/FileViewerContent";
+import { languageState } from "@/recoil/languageAtom";
 import { projectState } from "@/recoil/projectState";
 import { tempAtom } from "@/recoil/tempState";
-import { languageState } from "@/recoil/languageAtom";
-import { speechToText } from "@/api/Transcriptions";
-import { Audio } from "expo-av";
-import * as FileSystem from "expo-file-system";
 import { getFeatureFlag } from "@/utils/featureFlagStorage";
 import { requestMediaLibraryPermission } from "@/utils/imagePicker";
 import {
   AntDesign,
   Feather,
   Ionicons,
-  MaterialCommunityIcons,
   MaterialIcons,
 } from "@expo/vector-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import classNames from "classnames";
-import type { CameraCapturedPicture, CameraType } from "expo-camera";
+import { Audio } from "expo-av";
+import type { CameraType } from "expo-camera";
 import { CameraView, useCameraPermissions } from "expo-camera";
+import * as FileSystem from "expo-file-system";
 import { Image, ImageBackground } from "expo-image";
 import * as ImagePicker from "expo-image-picker";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
+import { useVideoPlayer, VideoView } from "expo-video";
+import * as VideoThumbnails from "expo-video-thumbnails";
 import { Pencil } from "lucide-react-native";
+
+import type { SelectedMediaItem } from "@/types/media";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  ActivityIndicator,
   Alert,
   Dimensions,
   FlatList,
@@ -61,6 +65,7 @@ import {
   Linking,
   Platform,
   ScrollView,
+  StatusBar,
   StyleSheet,
   TouchableOpacity,
   TouchableWithoutFeedback,
@@ -86,7 +91,7 @@ const MAX_ZOOM = 1;
 const clamp = (value: number, min: number, max: number) =>
   Math.min(Math.max(value, min), max);
 
-const pinToPlanImage = require("@/assets/images/pin-to-plan.svg");
+const pinToPlanImage = require("@/assets/images/pin-to-plan.png");
 
 const CameraComponent = ({
   children,
@@ -140,6 +145,11 @@ const TakePhotoScreen = () => {
   const fromChannel = params.fromChannel === "true";
   const [isLoadingIndicatorShown, setIsLoadingIndicatorShown] =
     useState<boolean>(false);
+  const [isLoadingFromPhotoLibrary, setIsLoadingFromPhotoLibrary] =
+    useState(false);
+  const [cameraBarPreviewUri, setCameraBarPreviewUri] = useState<string | null>(
+    null,
+  );
   const window = Dimensions.get("window");
   // Store initial window height to use when keyboard is visible (before it shrinks the view)
   const initialWindowHeight = useRef(window.height);
@@ -181,7 +191,7 @@ const TakePhotoScreen = () => {
   const messageRef = useRef<string>("");
   const [hasMessage, setHasMessage] = useState(false);
   const [step, setStep] = useState<"pre" | "post" | "anotation">("pre");
-  const photoRef = useRef<CameraCapturedPicture | null>(null);
+  const photoRef = useRef<SelectedMediaItem | null>(null);
   const cameraRef = useRef<CameraView>({} as CameraView);
   const [isBottomSheetOpen, setIsBottomSheetOpen] = useState(false);
   const [selectedKeyplan, setSelectedKeyplan] = useState<Keyplan | undefined>();
@@ -204,16 +214,27 @@ const TakePhotoScreen = () => {
   );
   const createPinMutation = useCreatePin();
   const { data: currentUser } = useGetCurrentUser();
-  const [photos, setPhotos] = useState<CameraCapturedPicture[]>([]);
+  const [photos, setPhotos] = useState<SelectedMediaItem[]>([]);
   const [currentPhotoIndex, setCurrentPhotoIndex] = useState(0);
   const totalPhotos = photos.length;
   const isMultiPhoto = totalPhotos > 1;
+  const isCurrentVideo = photoRef.current?.mediaType === "video";
+
+  const videoSource = isCurrentVideo ? (photoRef.current?.uri ?? null) : null;
+  const videoPlayer = useVideoPlayer(videoSource, (p) => {
+    if (videoSource) {
+      p.loop = true;
+      p.play();
+    }
+  });
+
   const [photoMessages, setPhotoMessages] = useState<string[]>([]);
   const [photoPins, setPhotoPins] = useState<Pin[] | boolean[]>([]);
   type VoicePhotoState = {
     uiState: "idle" | "recording" | "recorded" | "playing";
     durationSeconds: number;
     uri: string | null;
+    isTranscribing: boolean;
   };
   const [voicePhotoStates, setVoicePhotoStates] = useState<VoicePhotoState[]>(
     [],
@@ -248,6 +269,7 @@ const TakePhotoScreen = () => {
     uiState: "idle",
     durationSeconds: 0,
     uri: null,
+    isTranscribing: false,
   };
 
   const getVoiceState = (index = currentPhotoIndex): VoicePhotoState =>
@@ -266,13 +288,15 @@ const TakePhotoScreen = () => {
   // Derived values consumed by JSX (mirrors the old flat state variables)
   const voiceUIState = getVoiceState().uiState;
   const recordingSeconds = getVoiceState().durationSeconds;
+  const isCurrentPhotoTranscribing = getVoiceState().isTranscribing;
+  const isAnyTranscribing = voicePhotoStates.some((v) => v?.isTranscribing);
 
   const formatVoiceDuration = (secs: number) => {
     const m = Math.floor(secs / 60)
       .toString()
       .padStart(2, "0");
     const s = (secs % 60).toString().padStart(2, "0");
-    return `${m} : ${s}`;
+    return `${m}:${s}`;
   };
 
   // ── Voice handlers ───────────────────────────────────────────
@@ -346,42 +370,56 @@ const TakePhotoScreen = () => {
       const uri = voiceRecordingRef.current?.getURI() ?? null;
       voiceRecordingRef.current = null;
       if (uri) voiceActiveURIRef.current.set(capturedIndex, uri);
-      patchVoiceState({ uiState: "recorded", uri }, capturedIndex);
+      patchVoiceState(
+        { uiState: "recorded", uri, isTranscribing: !!uri },
+        capturedIndex,
+      );
 
       // Transcribe in background — fills the input for this photo when done
       if (uri) {
-        const fileInfo = await FileSystem.getInfoAsync(uri);
-        const audioFile = {
-          uri,
-          name: "voice-caption.m4a",
-          type: "audio/mp4",
-          size: fileInfo.exists ? ((fileInfo as any).size ?? 0) : 0,
-        } as unknown as File;
-        const transcript = await speechToText(
-          audioFile,
-          "whisper-1",
-          inAppLanguage,
-        );
-        // Only apply if user hasn't discarded this photo's recording
-        if (
-          transcript?.trim() &&
-          voiceActiveURIRef.current.get(capturedIndex) === uri
-        ) {
-          if (isMultiPhoto) {
-            setPhotoMessages((prev) => {
-              const next = [...prev];
-              next[capturedIndex] = transcript.trim();
-              return next;
-            });
-          } else {
-            messageRef.current = transcript.trim();
+        try {
+          const fileInfo = await FileSystem.getInfoAsync(uri);
+          const audioFile = {
+            uri,
+            name: "voice-caption.m4a",
+            type: "audio/mp4",
+            size: fileInfo.exists ? ((fileInfo as any).size ?? 0) : 0,
+          } as unknown as File;
+          let transcript = await speechToText(
+            audioFile,
+            "whisper-1",
+            inAppLanguage,
+          );
+          // Only apply if user hasn't discarded this photo's recording
+          if (
+            transcript?.trim() &&
+            voiceActiveURIRef.current.get(capturedIndex) === uri
+          ) {
+            transcript =
+              transcript.slice(-1) === "."
+                ? transcript.slice(0, -1)
+                : transcript;
+            if (isMultiPhoto) {
+              setPhotoMessages((prev) => {
+                const next = [...prev];
+                next[capturedIndex] = transcript.trim();
+                return next;
+              });
+            } else {
+              messageRef.current = transcript.trim();
+            }
+            if (capturedIndex === currentPhotoIndex) setHasMessage(true);
           }
-          if (capturedIndex === currentPhotoIndex) setHasMessage(true);
+        } finally {
+          patchVoiceState({ isTranscribing: false }, capturedIndex);
         }
       }
     } catch (error) {
       Logger.error("[TakePhoto] Failed to stop voice recording", error);
-      patchVoiceState({ uiState: "idle" }, capturedIndex);
+      patchVoiceState(
+        { uiState: "idle", isTranscribing: false },
+        capturedIndex,
+      );
     } finally {
       Audio.setAudioModeAsync({ allowsRecordingIOS: false }).catch(() => {});
     }
@@ -493,28 +531,36 @@ const TakePhotoScreen = () => {
     try {
       const hasPermission = await requestMediaLibraryPermission();
       if (!hasPermission) return;
+      setIsLoadingFromPhotoLibrary(true);
       const isMultiImageEnabled = getFeatureFlag(
         "ENABLE_UPLOAD_MULTI_IMAGE_FLOW",
       );
+      const allowVideoSelection = isMultiImageEnabled && fromChannel;
       // Calculate current photo count for selection limit
       const currentPhotoCount =
         photos.length > 0 ? photos.length : photoRef.current ? 1 : 0;
       const maxSelection = 10 - currentPhotoCount;
       const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ["images"],
+        mediaTypes: allowVideoSelection ? ["images", "videos"] : ["images"],
         quality: Platform.OS === "ios" ? 0.05 : 0.3,
-        base64: true,
+        base64: !isMultiImageEnabled,
         allowsEditing: false,
         allowsMultipleSelection: isMultiImageEnabled,
         selectionLimit: isMultiImageEnabled ? maxSelection : 1,
       });
-      if (result.canceled || !result.assets?.length) return;
-      const selectedPhotos: CameraCapturedPicture[] = result.assets.map(
-        (asset) => ({
+      if (result.canceled || !result.assets?.length) {
+        setIsLoadingFromPhotoLibrary(false);
+        return;
+      }
+      const selectedPhotos: SelectedMediaItem[] = result.assets.map(
+        (asset: any) => ({
           uri: asset.uri,
           width: asset.width,
           height: asset.height,
           base64: asset.base64 ?? undefined,
+          mediaType:
+            asset.type === "video" ? ("video" as const) : ("photo" as const),
+          duration: asset.duration,
         }),
       );
       if (photos.length === 0 && photoRef.current) {
@@ -525,16 +571,18 @@ const TakePhotoScreen = () => {
         setPhotoMessages([currentMessage, ...selectedPhotos.map(() => "")]);
         setCurrentPhotoIndex(1);
         setStep("post");
-        photoRef.current = selectedPhotos[0];
+        photoRef.current = selectedPhotos[0] ?? null;
       } else {
         const newStartIndex = photos.length;
         setPhotos((prev) => [...prev, ...selectedPhotos]);
         setPhotoMessages((prev) => [...prev, ...selectedPhotos.map(() => "")]);
         setCurrentPhotoIndex(newStartIndex);
         setStep("post");
-        photoRef.current = selectedPhotos[0];
+        photoRef.current = selectedPhotos[0] ?? null;
       }
+      setIsLoadingFromPhotoLibrary(false);
     } catch (error) {
+      setIsLoadingFromPhotoLibrary(false);
       Logger.error("[TakePhoto] Failed to open photo library", error);
     }
   };
@@ -548,9 +596,9 @@ const TakePhotoScreen = () => {
         photos.length === 0 &&
         temp.selectedPhotos?.length > 0
       ) {
-        const selectedPhotos = temp.selectedPhotos as CameraCapturedPicture[];
+        const selectedPhotos = temp.selectedPhotos as SelectedMediaItem[];
         setPhotos(selectedPhotos);
-        photoRef.current = selectedPhotos[0];
+        photoRef.current = selectedPhotos[0] ?? null;
         setCurrentPhotoIndex(0);
         setPhotoMessages(selectedPhotos.map(() => ""));
         setPhotoPins(selectedPhotos.map(() => false));
@@ -576,6 +624,38 @@ const TakePhotoScreen = () => {
     }, [refetch]),
   );
 
+  // Thumbnail for camera bar preview (photo uri or generated video thumbnail)
+  useEffect(() => {
+    const current = photos[currentPhotoIndex] ?? photoRef.current;
+    if (!current?.uri) {
+      setCameraBarPreviewUri(null);
+      return;
+    }
+    if (current.mediaType !== "video") {
+      setCameraBarPreviewUri(current.uri);
+      return;
+    }
+    let cancelled = false;
+    const loadThumb = async () => {
+      try {
+        const { uri } = await VideoThumbnails.getThumbnailAsync(current.uri, {
+          time: 0,
+        });
+        if (!cancelled) setCameraBarPreviewUri(uri);
+      } catch (error) {
+        Logger.error(
+          "[TakePhoto] Failed to generate camera bar video thumbnail",
+          error,
+        );
+        if (!cancelled) setCameraBarPreviewUri(null);
+      }
+    };
+    void loadThumb();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentPhotoIndex, photos]);
+
   const [scale, setScale] = React.useState(0);
   const lastScale = useRef<number>(0);
   const pinchGesture = React.useMemo(
@@ -600,12 +680,6 @@ const TakePhotoScreen = () => {
       : currentProjectKeyplans.filter((keyplan) =>
           keyplan.miscellaneous.filename.includes(searchPinText),
         );
-  const annotationButton = (
-    <TouchableOpacity onPress={() => setStep("anotation")}>
-      <Pencil size={24} color={tailwindColors.info[500]} />
-    </TouchableOpacity>
-  );
-
   useEffect(() => {
     if (step === "pre") {
       setIsBottomSheetOpen(false);
@@ -668,21 +742,48 @@ const TakePhotoScreen = () => {
   const handleNewPinPress = (newPin?: Pin) => {
     if (photoRef.current?.uri) {
       const currentMessageText = getCurrentMessage();
+      // Get voice file data for current photo
+      const currentVoiceState = getVoiceState();
+      const voiceFileUri =
+        currentVoiceState.uiState === "recorded"
+          ? currentVoiceState.uri
+          : undefined;
+      const voiceDurationMillis = voiceFileUri
+        ? currentVoiceState.durationSeconds * 1000
+        : undefined;
+
       // If coming from channel, return immediately without running API
       if (fromChannel && temp.onSendPressed) {
         // Multi-photo mode: send all photos at once
         if (isMultiPhoto) {
-          const allPhotosData = photos.map((photo, index) => ({
-            photo,
-            pin: photoPins[index] || undefined,
-            message: photoMessages[index] || "",
-          }));
+          const allPhotosData = photos.map((photo, index) => {
+            const photoVoiceState = getVoiceState(index);
+            const photoVoiceFileUri =
+              photoVoiceState.uiState === "recorded"
+                ? photoVoiceState.uri
+                : undefined;
+            const photoVoiceDurationMillis = photoVoiceFileUri
+              ? photoVoiceState.durationSeconds * 1000
+              : undefined;
+            return {
+              photo,
+              pin:
+                photo.mediaType === "video"
+                  ? undefined
+                  : photoPins[index] || undefined,
+              message: photoMessages[index] || "",
+              voiceFileUri: photoVoiceFileUri || undefined,
+              voiceDurationMillis: photoVoiceDurationMillis,
+            };
+          });
 
           temp.onSendPressed(
             newPin || undefined,
             photoRef.current,
             currentMessageText,
             allPhotosData,
+            voiceFileUri || undefined,
+            voiceDurationMillis,
           );
           setTemp({
             ...temp,
@@ -692,8 +793,17 @@ const TakePhotoScreen = () => {
           return;
         }
 
-        // Single photo mode
-        temp.onSendPressed(photoPins[0], photoRef.current, currentMessageText);
+        // Single item mode: force pin=undefined for video
+        const currentPin =
+          photoRef.current?.mediaType === "video" ? undefined : photoPins[0];
+        temp.onSendPressed(
+          currentPin,
+          photoRef.current,
+          currentMessageText,
+          undefined,
+          voiceFileUri || undefined,
+          voiceDurationMillis,
+        );
         setTemp({
           ...temp,
           onSendPressed: undefined,
@@ -780,59 +890,38 @@ const TakePhotoScreen = () => {
       );
     }
 
+    // Image has pinned to keyplan
     if (photoPins[currentPhotoIndex] && step !== "pre") {
       return (
         <TouchableWithoutFeedback onPress={Keyboard.dismiss} accessible={false}>
           <AnimatedKeyboardAvoidingView className="flex-1 flex-col">
+            <StatusBar barStyle="light-content" />
+            <View style={[styles.statusBarOverlay, { height: insets.top }]} />
             <Box className="flex flex-1 flex-col justify-between">
-              <Container
-                as={HStack}
-                className="items-centerw-full flex-row justify-between pb-4 bg-black items-center gap-4"
-                style={{
-                  paddingTop: insets.top,
+              <TouchableOpacity
+                onPress={async () => {
+                  setPhotoPins((prev) => {
+                    const newPins = [...prev];
+                    newPins[currentPhotoIndex] = false;
+                    return newPins;
+                  });
+                  setSelectedKeyplan(undefined);
+                  setStep("post");
                 }}
+                style={[styles.floatingButtonLeft, { top: insets.top + 8 }]}
               >
-                <TouchableOpacity
-                  onPress={async () => {
-                    setPhotoPins((prev) => {
-                      const newPins = [...prev];
-                      newPins[currentPhotoIndex] = false;
-                      return newPins;
-                    });
-                    setSelectedKeyplan(undefined);
-                    setStep("post");
-                  }}
-                >
-                  <Ionicons
-                    name="chevron-back-outline"
-                    size={20}
-                    color={tailwindColors.typography[300]}
-                  />
-                </TouchableOpacity>
-                <Text
-                  isTruncated
-                  size="lg"
-                  numberOfLines={1}
-                  className="text-typography-300 w-full overflow-hidden flex-1 text-center"
-                >
-                  Image pin to {selectedKeyplan?.miscellaneous?.filename}
-                </Text>
-                <TouchableOpacity
-                  onPress={async () => {
-                    Keyboard.dismiss();
-                    setIsBottomSheetOpen(true);
-                    setIsTaskBottomSheetOpen(false);
-                    setIsKeyPlanBottomSheetOpen(false);
-                  }}
-                >
-                  <CustomIcon
-                    name="edit-map"
-                    size={28}
-                    color={tailwindColors.typography[300]}
-                  />
-                </TouchableOpacity>
-              </Container>
-              <HStack className="pt-4 w-full justify-end items-start flex-1">
+                <Ionicons name="chevron-back-outline" size={18} color="white" />
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => setStep("anotation")}
+                style={[styles.floatingButtonRight, { top: insets.top + 8 }]}
+              >
+                <Pencil size={18} color="white" />
+              </TouchableOpacity>
+              <HStack
+                className="w-full justify-end items-start flex-1"
+                style={{ paddingTop: "40%" }}
+              >
                 <TouchableOpacity
                   onPress={() => {
                     Keyboard.dismiss();
@@ -850,19 +939,13 @@ const TakePhotoScreen = () => {
                   className="justify-between gap-2 py-2 items-center"
                   style={{ paddingBottom: insets.bottom }}
                 >
-                  {/*annotationButton*/}
                   <TouchableOpacity
-                    className="bg-[#424242] p-2 rounded-full"
+                    className="bg-[#424242] rounded-full w-[36px] h-[36px] items-center justify-center"
                     onPress={goToCamera}
                     disabled={totalPhotos >= 10}
                     style={{ opacity: totalPhotos >= 10 ? 0.4 : 1 }}
                   >
-                    <MaterialCommunityIcons
-                      name="camera-plus-outline"
-                      size={23}
-                      color="white"
-                      className="-translate-x-[1px]"
-                    />
+                    <CustomIcon name="camera-plus" size={23} color="white" />
                   </TouchableOpacity>
                   {voiceUIState === "idle" ? (
                     <Input
@@ -872,8 +955,8 @@ const TakePhotoScreen = () => {
                           : "single-photo-input"
                       }
                       placeholder={t("takePhoto.enterMessage")}
-                      fieldClassName="text-white"
-                      className="bg-[#181719] rounded-full border border-[#414141] flex-1 px-3"
+                      fieldClassName="text-white placeholder:text-white"
+                      className="bg-[#181719] rounded-full border border-[#414141] flex-1"
                       multilineAutoHeight
                       minHeight={40}
                       maxHeight={60}
@@ -895,24 +978,45 @@ const TakePhotoScreen = () => {
                       }}
                     />
                   ) : voiceUIState === "recording" ? (
-                    <View className="flex-1 flex-row items-center justify-center gap-2 bg-[#181719] rounded-full border border-[#414141] h-10">
+                    <View
+                      className="flex-1 flex-row items-center justify-center gap-2 bg-[#181719] rounded-full border border-[#414141]"
+                      style={{ minHeight: 40 }}
+                    >
                       <View className="w-2 h-2 rounded-full bg-red-500" />
-                      <Text className="text-white text-sm font-medium">
+                      <Text
+                        className="text-white"
+                        style={styles.voiceDurationText}
+                      >
                         {formatVoiceDuration(recordingSeconds)}
                       </Text>
                     </View>
                   ) : (
-                    <View className="flex-1 flex-row items-center justify-between bg-[#181719] rounded-full border border-[#414141] h-10 px-4">
-                      <TouchableOpacity onPress={handleVoicePlayPause}>
-                        <Ionicons
-                          name={voiceUIState === "playing" ? "pause" : "play"}
-                          size={18}
-                          color="white"
-                        />
+                    <View
+                      className="flex-1 flex-row items-center justify-between bg-[#181719] rounded-full border border-[#414141] px-4"
+                      style={{ minHeight: 40 }}
+                    >
+                      <TouchableOpacity
+                        onPress={handleVoicePlayPause}
+                        disabled={isCurrentPhotoTranscribing}
+                      >
+                        {isCurrentPhotoTranscribing ? (
+                          <ActivityIndicator size="small" color="white" />
+                        ) : (
+                          <Ionicons
+                            name={voiceUIState === "playing" ? "pause" : "play"}
+                            size={18}
+                            color="white"
+                          />
+                        )}
                       </TouchableOpacity>
-                      <Text className="text-white text-sm font-medium">
-                        {formatVoiceDuration(recordingSeconds)}
-                      </Text>
+                      {!isCurrentPhotoTranscribing && (
+                        <Text
+                          className="text-white"
+                          style={styles.voiceDurationText}
+                        >
+                          {formatVoiceDuration(recordingSeconds)}
+                        </Text>
+                      )}
                       <TouchableOpacity onPress={handleVoiceDiscard}>
                         <AntDesign name="close" size={18} color="white" />
                       </TouchableOpacity>
@@ -925,18 +1029,18 @@ const TakePhotoScreen = () => {
                     >
                       <TouchableOpacity
                         onPress={handleVoiceCaptionPress}
-                        className="bg-[#424242] p-2 rounded-full"
+                        className="bg-[#424242] rounded-full w-[36px] h-[36px] items-center justify-center"
                       >
-                        <Ionicons name="mic-outline" size={23} color="white" />
+                        <CustomIcon name="mic" size={23} color="white" />
                       </TouchableOpacity>
                     </Animated.View>
                   )}
                   {voiceUIState === "recording" && (
                     <TouchableOpacity
                       onPress={handleVoiceStopPress}
-                      className="bg-[#424242] p-2 rounded-full"
+                      className="bg-[#424242] rounded-full w-[36px] h-[36px] items-center justify-center"
                     >
-                      <Ionicons name="square" size={20} color="white" />
+                      <CustomIcon name="square" size={14} color="white" />
                     </TouchableOpacity>
                   )}
                   {voiceUIState !== "recording" &&
@@ -945,7 +1049,9 @@ const TakePhotoScreen = () => {
                         onPress={() =>
                           handleNewPinPress(photoPins[currentPhotoIndex] as Pin)
                         }
+                        disabled={isAnyTranscribing}
                         className="bg-[#0da6f2] p-2 rounded-full"
+                        style={{ opacity: isAnyTranscribing ? 0.5 : 1 }}
                       >
                         <MaterialIcons name="send" size={23} color="white" />
                       </TouchableOpacity>
@@ -968,7 +1074,8 @@ const TakePhotoScreen = () => {
     if (step === "post") {
       return (
         <TouchableWithoutFeedback onPress={Keyboard.dismiss} accessible={false}>
-          <View style={StyleSheet.absoluteFillObject}>
+          <AnimatedKeyboardAvoidingView style={StyleSheet.absoluteFillObject}>
+            <StatusBar barStyle="light-content" />
             {/* Top section - hidden visually when keyboard is visible, but keeps its height */}
             <Animated.View
               pointerEvents={isKeyboardVisible ? "none" : "auto"}
@@ -980,121 +1087,117 @@ const TakePhotoScreen = () => {
                   left: 0,
                   right: 0,
                   zIndex: 10,
+                  backgroundColor: "#000000",
                 },
                 topSectionAnimatedStyle,
               ]}
             >
-              <Container as={VStack} className="bg-black py-2 gap-6">
-                <HStack className="items-center flex-row justify-between">
-                  <TouchableOpacity
-                    onPress={async () => {
-                      if (isSearchPinEnabled) {
-                        setIsSearchPinEnabled(false);
-                        return;
-                      }
-                      messageRef.current = "";
-                      if (fromLibrary) {
-                        router.back();
-                        return;
-                      }
-                      setStep("pre");
-                    }}
-                  >
-                    <Ionicons
-                      name="chevron-back-outline"
-                      size={20}
-                      color={tailwindColors.typography[300]}
-                    />
-                  </TouchableOpacity>
-                  {!isSearchPinEnabled ? (
-                    <Text size="lg" className="text-typography-300">
-                      Pin Image to Plan
-                    </Text>
-                  ) : (
-                    <Input
-                      icon={SearchIcon}
-                      placeholder={t("takePhoto.searchPlanToPin")}
-                      fieldProps={{
-                        value: searchPinText,
-                        onChangeText(text) {
-                          setSearchPinText(text);
-                        },
-                      }}
-                    />
-                  )}
-                  {!isSearchPinEnabled && (
+              {currentProjectKeyplans.length > 0 ? (
+                <Container as={VStack} className="bg-black py-2 gap-6">
+                  <HStack className="items-center flex-row justify-between">
                     <TouchableOpacity
-                      onPress={() => {
-                        setIsSearchPinEnabled(true);
+                      onPress={async () => {
+                        if (isSearchPinEnabled) {
+                          setIsSearchPinEnabled(false);
+                          return;
+                        }
+                        messageRef.current = "";
+                        if (fromLibrary) {
+                          router.back();
+                          return;
+                        }
+                        setStep("pre");
                       }}
                     >
-                      <AntDesign
-                        name="search1"
+                      <Ionicons
+                        name="chevron-back-outline"
                         size={20}
                         color={tailwindColors.typography[300]}
                       />
                     </TouchableOpacity>
-                  )}
-                </HStack>
-
-                <Box className="w-full">
-                  <FlatList
-                    horizontal
-                    data={keyplans}
-                    contentContainerClassName="gap-3"
-                    renderItem={({ item }) => (
+                    {!isSearchPinEnabled ? (
+                      <Text size="lg" className="text-typography-300">
+                        Pin Image to Plan
+                      </Text>
+                    ) : (
+                      <Input
+                        icon={SearchIcon}
+                        placeholder={t("takePhoto.searchPlanToPin")}
+                        fieldProps={{
+                          value: searchPinText,
+                          onChangeText(text) {
+                            setSearchPinText(text);
+                          },
+                        }}
+                      />
+                    )}
+                    {!isSearchPinEnabled && (
                       <TouchableOpacity
                         onPress={() => {
-                          setSelectedKeyplan(item);
-                          setIsKeyPlanBottomSheetOpen(true);
+                          setIsSearchPinEnabled(true);
                         }}
                       >
-                        <VStack className="w-[111] h-[90]">
-                          <ImageBackground
-                            source={{ uri: item.thumbnail }}
-                            resizeMode="cover"
-                            style={{
-                              backgroundColor: "white",
-                              borderRadius: 5,
-                              overflow: "hidden",
-                              borderWidth: 1,
-                              borderColor: "#E6E6E6",
-                            }}
-                          >
-                            <Box className="w-[111] h-[72] aspect-video" />
-                          </ImageBackground>
-                          <Text
-                            numberOfLines={1}
-                            isTruncated
-                            size="sm"
-                            className="text-typography-700 mt-2 font-medium w-fit py-[1px] px-[12px] overflow-visible absolute top-[50%] left-[50%] -translate-x-1/2 -translate-y-[-50%] bg-background-100 border border-[#D3D3D3] rounded-full text"
-                          >
-                            {item.miscellaneous.filename.split(".")[0]}
-                          </Text>
-                        </VStack>
+                        <AntDesign
+                          name="search1"
+                          size={20}
+                          color={tailwindColors.typography[300]}
+                        />
                       </TouchableOpacity>
                     )}
-                    keyExtractor={(item) => `${item.id}`}
-                  />
-                </Box>
-              </Container>
+                  </HStack>
+
+                  <Box className="w-full">
+                    <FlatList
+                      horizontal
+                      data={keyplans}
+                      contentContainerClassName="gap-3"
+                      renderItem={({ item }) => (
+                        <TouchableOpacity
+                          onPress={() => {
+                            setSelectedKeyplan(item);
+                            setIsKeyPlanBottomSheetOpen(true);
+                          }}
+                        >
+                          <VStack className="w-[111] h-[90]">
+                            <ImageBackground
+                              source={{ uri: item.thumbnail }}
+                              resizeMode="cover"
+                              style={{
+                                backgroundColor: "white",
+                                borderRadius: 5,
+                                overflow: "hidden",
+                                borderWidth: 1,
+                                borderColor: "#E6E6E6",
+                              }}
+                            >
+                              <Box className="w-[111] h-[72] aspect-video" />
+                            </ImageBackground>
+                            <Text
+                              numberOfLines={1}
+                              isTruncated
+                              size="sm"
+                              className="text-typography-700 mt-2 font-medium w-fit py-[1px] px-[12px] overflow-visible absolute top-[50%] left-[50%] -translate-x-1/2 -translate-y-[-50%] bg-background-100 border border-[#D3D3D3] rounded-full text"
+                            >
+                              {item.miscellaneous.filename.split(".")[0]}
+                            </Text>
+                          </VStack>
+                        </TouchableOpacity>
+                      )}
+                      keyExtractor={(item) => `${item.id}`}
+                    />
+                  </Box>
+                </Container>
+              ) : null}
             </Animated.View>
 
             {/* Bottom input section - positioned above keyboard */}
-            <View
-              style={{
-                position: "absolute",
-                bottom: 0,
-                left: 0,
-                right: 0,
-                zIndex: 10,
-              }}
-            >
+            <View className="flex-1" pointerEvents="none" />
+            <View>
               <Container className="flex flex-col bg-transparent">
                 <HStack
                   className="justify-between gap-2 py-2 items-center"
                   style={{
-                    paddingBottom: isKeyboardVisible ? 8 : insets.bottom,
+                    paddingBottom: insets.bottom,
                   }}
                 >
                   <TouchableOpacity
@@ -1103,12 +1206,7 @@ const TakePhotoScreen = () => {
                     disabled={totalPhotos >= 10}
                     style={{ opacity: totalPhotos >= 10 ? 0.4 : 1 }}
                   >
-                    <MaterialCommunityIcons
-                      name="camera-plus-outline"
-                      size={23}
-                      color="white"
-                      className="-translate-x-[1px]"
-                    />
+                    <CustomIcon name="camera-plus" size={23} color="white" />
                   </TouchableOpacity>
                   {voiceUIState === "idle" ? (
                     <Input
@@ -1118,7 +1216,7 @@ const TakePhotoScreen = () => {
                           : "single-photo-input"
                       }
                       placeholder={t("takePhoto.enterMessage")}
-                      fieldClassName="text-white"
+                      fieldClassName="text-white placeholder:text-white"
                       className="bg-[#181719] rounded-full border border-[#414141] flex-1 px-3"
                       multilineAutoHeight
                       minHeight={40}
@@ -1149,16 +1247,25 @@ const TakePhotoScreen = () => {
                     </View>
                   ) : (
                     <View className="flex-1 flex-row items-center justify-between bg-[#181719] rounded-full border border-[#414141] h-10 px-4">
-                      <TouchableOpacity onPress={handleVoicePlayPause}>
-                        <Ionicons
-                          name={voiceUIState === "playing" ? "pause" : "play"}
-                          size={18}
-                          color="white"
-                        />
+                      <TouchableOpacity
+                        onPress={handleVoicePlayPause}
+                        disabled={isCurrentPhotoTranscribing}
+                      >
+                        {!isCurrentPhotoTranscribing && (
+                          <Ionicons
+                            name={voiceUIState === "playing" ? "pause" : "play"}
+                            size={18}
+                            color="white"
+                          />
+                        )}
                       </TouchableOpacity>
-                      <Text className="text-white text-sm font-medium">
-                        {formatVoiceDuration(recordingSeconds)}
-                      </Text>
+                      {!isCurrentPhotoTranscribing ? (
+                        <Text className="text-white text-sm font-medium">
+                          {formatVoiceDuration(recordingSeconds)}
+                        </Text>
+                      ) : (
+                        <ActivityIndicator size="small" color="white" />
+                      )}
                       <TouchableOpacity onPress={handleVoiceDiscard}>
                         <AntDesign name="close" size={18} color="white" />
                       </TouchableOpacity>
@@ -1173,7 +1280,7 @@ const TakePhotoScreen = () => {
                         onPress={handleVoiceCaptionPress}
                         className="bg-[#424242] p-2 rounded-full"
                       >
-                        <Ionicons name="mic-outline" size={23} color="white" />
+                        <CustomIcon name="mic" size={23} color="white" />
                       </TouchableOpacity>
                     </Animated.View>
                   )}
@@ -1189,7 +1296,9 @@ const TakePhotoScreen = () => {
                     (temp.onSendPressed && !isKeyboardVisible ? (
                       <TouchableOpacity
                         onPress={() => handleNewPinPress()}
+                        disabled={isAnyTranscribing}
                         className="bg-[#0da6f2] p-2 rounded-full"
+                        style={{ opacity: isAnyTranscribing ? 0.5 : 1 }}
                       >
                         <MaterialIcons name="send" size={23} color="white" />
                       </TouchableOpacity>
@@ -1204,7 +1313,7 @@ const TakePhotoScreen = () => {
                 </HStack>
               </Container>
             </View>
-          </View>
+          </AnimatedKeyboardAvoidingView>
         </TouchableWithoutFeedback>
       );
     }
@@ -1239,13 +1348,20 @@ const TakePhotoScreen = () => {
             </HStack>
           </Container>
           <Container className="w-full">
-            <HStack className="items-center justify-between">
+            <HStack className="items-center justify-between px-5">
               {/* Gallery button */}
               <RoundedTransparentButton
-                icon={
-                  <Ionicons name="images-outline" size={20} color="#FFFFFF" />
-                }
-                onPress={openPhotoLibrary}
+                icon={<CustomIcon name="images" size={28} color="#FFFFFF" />}
+                onPress={() => {
+                  photos.length < 10
+                    ? openPhotoLibrary()
+                    : Alert.alert(
+                        "Limit reached",
+                        "Cannot sent more than 10 images at a time",
+                        [{ text: "OK" }],
+                      );
+                }}
+                className="w-12 h-12"
               />
               {/* Shutter button */}
               <TouchableOpacity
@@ -1261,6 +1377,16 @@ const TakePhotoScreen = () => {
                       quality: Platform.OS === "ios" ? 0.05 : 0.3,
                       base64: true,
                     });
+                    // Stop once the length reach 10
+                    if (photos.length >= 10) {
+                      Alert.alert(
+                        "Limit reached",
+                        "Cannot sent more than 10 images at a time",
+                        [{ text: "OK" }],
+                      );
+                      return;
+                    }
+
                     const startTime = Date.now();
                     const data = await cameraRef.current?.takePictureAsync({
                       base64: true,
@@ -1278,23 +1404,21 @@ const TakePhotoScreen = () => {
                     });
                     if (data?.uri) {
                       if (photos.length >= 1) {
-                        console.log("huhu hehe");
                         const newStartIndex = photos.length;
                         setPhotos((prev) => [...prev, data]);
                         setPhotoMessages((prev) => [...prev, ""]);
                         setCurrentPhotoIndex(newStartIndex);
-                        setStep("post");
                         photoRef.current = data;
                       }
-                      if (photos.length === 0 && photoRef.current) {
+                      if (photos.length === 0) {
                         const currentPhoto = photoRef.current;
-                        setPhotos([currentPhoto, data]);
+                        setPhotos(currentPhoto ? [currentPhoto, data] : [data]);
                         setPhotoMessages([messageRef.current || "", ""]);
                         setCurrentPhotoIndex(1);
-                        setStep("post");
                         photoRef.current = data;
-                        cameraRef.current?.pausePreview();
-                        return;
+                        setStep("post");
+                        // cameraRef.current?.pausePreview();
+                        // return;
                       }
                       console.log(
                         "📷 [TakePhoto] Photo captured successfully, URI:",
@@ -1302,9 +1426,8 @@ const TakePhotoScreen = () => {
                       );
                       photoRef.current = data;
                       console.log("📷 [TakePhoto] Pausing camera preview...");
-                      cameraRef.current?.pausePreview();
+                      // cameraRef.current?.pausePreview();
                       console.log("📷 [TakePhoto] Setting step to post");
-                      setStep("post");
                     } else {
                       console.log(
                         "📷 [TakePhoto] Warning: No URI in captured photo data",
@@ -1320,26 +1443,50 @@ const TakePhotoScreen = () => {
                     Alert.alert(tErrors("takePhoto.failedToTakePicture"));
                   }
                 }}
-                className="p-[2] ml-5 rounded-full border-4 border-white opacity-85 flex justify-center items-center"
+                className="rounded-full border-4 border-white flex justify-center items-center"
+                style={{ width: 72, height: 72, padding: 2, marginLeft: 40 }}
               >
-                <Box className="p-8 rounded-full bg-background-white" />
+                <Box className="flex-1 w-full rounded-full bg-background-white" />
               </TouchableOpacity>
               {photoRef.current?.uri ? (
                 <TouchableOpacity onPress={() => setStep("post")}>
                   <Box
                     className={"rounded-xl overflow-hidden"}
                     style={{
-                      width: 60,
-                      height: 60,
+                      width: 82,
+                      height: 82,
                       borderWidth: 1,
                       borderColor: "#dddcdb",
                     }}
                   >
-                    <Image
-                      source={photoRef.current?.uri}
-                      className="w-full h-full"
-                      style={{ opacity: 1 }}
-                    />
+                    {(() => {
+                      const current =
+                        photos[currentPhotoIndex] ?? photoRef.current;
+                      const isVideo = current?.mediaType === "video";
+                      const previewUri = isVideo
+                        ? cameraBarPreviewUri
+                        : (current?.uri ?? null);
+                      if (previewUri) {
+                        return (
+                          <Image
+                            source={{ uri: previewUri }}
+                            className="w-full h-full"
+                            style={{ opacity: 1 }}
+                          />
+                        );
+                      }
+                      if (isVideo) {
+                        return (
+                          <View
+                            className="w-full h-full items-center justify-center bg-[#dddcdb]"
+                            style={{ opacity: 1 }}
+                          >
+                            <ActivityIndicator size="small" color="#666" />
+                          </View>
+                        );
+                      }
+                      return null;
+                    })()}
                   </Box>
                   {totalPhotos > 1 && (
                     <Box
@@ -1348,7 +1495,7 @@ const TakePhotoScreen = () => {
                     >
                       <Text
                         size="lg"
-                        className="text-white font-bold"
+                        className="text-white font-semibold"
                         style={{ marginTop: -2 }}
                       >
                         {totalPhotos}
@@ -1357,7 +1504,7 @@ const TakePhotoScreen = () => {
                   )}
                 </TouchableOpacity>
               ) : (
-                <Box style={{ marginRight: 60 }}></Box>
+                <Box style={{ marginRight: 82 }}></Box>
               )}
             </HStack>
           </Container>
@@ -1402,22 +1549,28 @@ const TakePhotoScreen = () => {
             >
               {!["pre", "anotation"].includes(step) && (
                 <>
-                  <ZoomableImageView
-                    resizeMode="contain"
-                    onLoadEnd={() => {}}
-                    source={{ uri: photoRef.current?.uri }}
-                    style={StyleSheet.absoluteFillObject}
-                  />
-                  {/* Dark overlay when keyboard is visible */}
+                  {isCurrentVideo ? (
+                    <VideoView
+                      player={videoPlayer}
+                      style={StyleSheet.absoluteFillObject}
+                      contentFit="contain"
+                      nativeControls
+                    />
+                  ) : (
+                    <ZoomableImageView
+                      resizeMode="contain"
+                      onLoadEnd={() => {}}
+                      source={{ uri: photoRef.current?.uri }}
+                      style={StyleSheet.absoluteFillObject}
+                    />
+                  )}
                   {isKeyboardVisible && (
                     <Animated.View
                       entering={FadeIn.duration(150)}
                       exiting={FadeOut.duration(150)}
                       style={[
                         StyleSheet.absoluteFillObject,
-                        {
-                          backgroundColor: "rgba(0, 0, 0, 0.5)",
-                        },
+                        { backgroundColor: "rgba(0, 0, 0, 0.5)" },
                       ]}
                       pointerEvents="none"
                     />
@@ -1425,22 +1578,50 @@ const TakePhotoScreen = () => {
                 </>
               )}
             </Box>
-            {!["pre", "anotation"].includes(step) && !isKeyboardVisible && (
-              <TouchableOpacity
-                onPress={() => setStep("anotation")}
-                style={{
-                  position: "absolute",
-                  top: "24%",
-                  right: "5%",
-                  borderRadius: 999,
-                  padding: 9,
-                  backgroundColor: "#454646",
-                  zIndex: 100,
-                }}
-              >
-                <Pencil size={18} color="white" />
-              </TouchableOpacity>
-            )}
+            {!["pre", "anotation"].includes(step) &&
+              !isKeyboardVisible &&
+              !photoPins[currentPhotoIndex] && (
+                <>
+                  {currentProjectKeyplans.length === 0 && (
+                    <TouchableOpacity
+                      onPress={async () => {
+                        messageRef.current = "";
+                        if (fromLibrary) {
+                          router.back();
+                          return;
+                        }
+                        setStep("pre");
+                      }}
+                      style={[
+                        styles.floatingButtonLeft,
+                        { top: insets.top + 8 },
+                      ]}
+                    >
+                      <Ionicons
+                        name="chevron-back-outline"
+                        size={18}
+                        color="white"
+                      />
+                    </TouchableOpacity>
+                  )}
+                  {!isCurrentVideo && (
+                    <TouchableOpacity
+                      onPress={() => setStep("anotation")}
+                      style={[
+                        styles.floatingButtonRight,
+                        {
+                          top:
+                            currentProjectKeyplans.length === 0
+                              ? insets.top + 8
+                              : "24%",
+                        },
+                      ]}
+                    >
+                      <Pencil size={18} color="white" />
+                    </TouchableOpacity>
+                  )}
+                </>
+              )}
             {renderContent()}
             {/* Floating multi-photo gallery */}
             {isMultiPhoto &&
@@ -1475,7 +1656,7 @@ const TakePhotoScreen = () => {
                           : index;
                       setPhotos(newPhotos);
                       setCurrentPhotoIndex(newIndex);
-                      photoRef.current = newPhotos[newIndex];
+                      photoRef.current = newPhotos[newIndex] ?? null;
                     }}
                   />
                 </Box>
@@ -1485,6 +1666,9 @@ const TakePhotoScreen = () => {
       </GestureDetector>
       {isBottomSheetOpen && (
         <OverlayBlurView>
+          <TouchableWithoutFeedback onPress={() => setIsBottomSheetOpen(false)}>
+            <View style={StyleSheet.absoluteFillObject} />
+          </TouchableWithoutFeedback>
           <BottomSheet
             enableDynamicSizing
             onClose={() => setIsBottomSheetOpen(false)}
@@ -1653,8 +1837,10 @@ const TakePhotoScreen = () => {
           </BottomSheet>
         </OverlayBlurView>
       )}
-      {!fromChannel && (isLoadingIndicatorShown || isLoading || isPending) && (
-        <LoadingIndicator mode="light" />
+      {(isLoadingFromPhotoLibrary ||
+        (!fromChannel &&
+          (isLoadingIndicatorShown || isLoading || isPending))) && (
+        <LoadingIndicator mode="light" overlay={!!isLoadingFromPhotoLibrary} />
       )}
     </>
   );
@@ -1664,6 +1850,34 @@ const styles = StyleSheet.create({
   iosInputPadding: {
     paddingTop: 10,
     paddingBottom: 10,
+  },
+  voiceDurationText: {
+    fontFamily: "ChivoMono",
+    fontSize: 16,
+  },
+  statusBarOverlay: {
+    position: "absolute" as const,
+    top: 0,
+    left: 0,
+    right: 0,
+    backgroundColor: "#000000",
+    zIndex: 10,
+  },
+  floatingButtonLeft: {
+    position: "absolute" as const,
+    left: 16,
+    borderRadius: 999,
+    padding: 9,
+    backgroundColor: "#454646",
+    zIndex: 100,
+  },
+  floatingButtonRight: {
+    position: "absolute" as const,
+    right: "5%",
+    borderRadius: 999,
+    padding: 9,
+    backgroundColor: "#454646",
+    zIndex: 100,
   },
 });
 

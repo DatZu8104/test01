@@ -2,11 +2,15 @@ import type { Pin } from "@/api/keyplans";
 import CustomImagePreviewModal from "@/components/CustomImagePreviewModal";
 import { Box } from "@/components/ui/box";
 import { Text } from "@/components/ui/text";
+import { useDeleteAsset } from "@/hooks/react-query/useDeleteAsset";
 import { useVideoPlayer, VideoView } from "expo-video";
-import { Pause, Play, X } from "lucide-react-native";
+import { Pause, Play, Trash2, X } from "lucide-react-native";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import type { LayoutChangeEvent } from "react-native";
 import {
+  ActivityIndicator,
+  Alert,
   Modal,
   Platform,
   StyleSheet,
@@ -27,7 +31,9 @@ const MediaPreviewModal = ({
   onClose,
   onRefresh,
 }: MediaPreviewModalProps) => {
+  const { t } = useTranslation("project");
   const { width, height } = useWindowDimensions();
+  const deleteAssetMutation = useDeleteAsset();
   const [showControls, setShowControls] = useState(true);
   const controlsTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const progressBarWidthRef = useRef<number>(width);
@@ -183,6 +189,41 @@ const MediaPreviewModal = ({
     [duration, player],
   );
 
+  const handleDeleteMedia = useCallback(() => {
+    if (!selectedMedia) return;
+
+    Alert.alert(
+      t("imagePreview.deleteConfirmTitle"),
+      t("imagePreview.deleteConfirmMessage"),
+      [
+        {
+          text: t("imagePreview.cancel"),
+          style: "cancel",
+        },
+        {
+          text: t("imagePreview.delete"),
+          style: "destructive",
+          onPress: () => {
+            deleteAssetMutation.mutate(
+              {
+                assetId: selectedMedia.id,
+                mediaType: selectedMedia.type,
+              },
+              {
+                onSuccess: () => {
+                  onClose();
+                },
+                onError: () => {
+                  Alert.alert(t("error"), t("imagePreview.deleteError"));
+                },
+              },
+            );
+          },
+        },
+      ],
+    );
+  }, [selectedMedia, deleteAssetMutation, onClose, t]);
+
   const handleClose = useCallback(() => {
     player.pause();
     onClose();
@@ -208,6 +249,8 @@ const MediaPreviewModal = ({
         timestamp={selectedMedia.update_at}
         onClose={onClose}
         pin={pinData as unknown as Pin}
+        onDelete={handleDeleteMedia}
+        isDeleting={deleteAssetMutation.isPending}
         onMessageUpdated={() => {
           // Refresh data after pin creation
           if (onRefresh) {
@@ -261,8 +304,19 @@ const MediaPreviewModal = ({
             style={StyleSheet.absoluteFillObject}
             className="justify-between"
           >
-            {/* Top Bar - Close Button */}
-            <Box className="flex-row justify-end p-4 pt-12">
+            {/* Top Bar - Delete and Close Buttons */}
+            <Box className="flex-row justify-end p-4 pt-12 gap-3">
+              <TouchableOpacity
+                onPress={handleDeleteMedia}
+                disabled={deleteAssetMutation.isPending}
+                className="w-10 h-10 rounded-full bg-black/50 items-center justify-center"
+              >
+                {deleteAssetMutation.isPending ? (
+                  <ActivityIndicator size="small" color="white" />
+                ) : (
+                  <Trash2 size={20} color="white" />
+                )}
+              </TouchableOpacity>
               <TouchableOpacity
                 onPress={handleClose}
                 className="w-10 h-10 rounded-full bg-black/50 items-center justify-center"

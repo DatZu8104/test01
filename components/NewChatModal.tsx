@@ -25,7 +25,7 @@ import { CameraView, useCameraPermissions } from "expo-camera";
 import { Image } from "expo-image";
 import * as ImagePicker from "expo-image-picker";
 import { useRouter } from "expo-router";
-import { Camera, ImageIcon, Lock, Users, XIcon } from "lucide-react-native";
+import { Camera, ImageIcon, XIcon } from "lucide-react-native";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -41,8 +41,9 @@ import {
   View,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import tailwindColors from "tailwindcss/colors";
 import { useRecoilState } from "recoil";
+// import tailwindColors from "tailwindcss/colors";
+import { tailwindColors } from "@/constants/Colors";
 import Container from "./Container";
 import CustomAvatar from "./CustomAvatar";
 import Input from "./Input";
@@ -95,17 +96,17 @@ const RadiusButton = ({ isChecked }: { isChecked: boolean }) => (
 );
 
 const styles = StyleSheet.create({
-  privateGroupIconBadge: {
+  publicGroupIconBadge: {
     position: "absolute",
-    left: 12,
-    top: 12,
+    left: 10,
+    top: 10,
     zIndex: 10,
-    width: 26,
-    height: 26,
+    width: 32,
+    height: 32,
     borderRadius: 999,
     borderWidth: 1,
-    borderColor: tailwindColors.gray[400],
-    backgroundColor: tailwindColors.white,
+    borderColor: tailwindColors.gray[300],
+    backgroundColor: tailwindColors.badge.goldBadge,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -318,9 +319,16 @@ const NewChatModal = () => {
           return;
         } else {
           // Keep isCheckingChannel true while creating to prevent duplicate clicks
+          // Generate channel name from both users for push notification
+          const directMessageChannelName = [
+            user.nickname || user.nick_name || "",
+            sdk.currentUser?.nickname || "",
+          ]
+            .filter(Boolean)
+            .join(", ");
           createGroupChatForUsers(
             [user.user_id],
-            "", //set channel name to empty since this is a direct message
+            directMessageChannelName,
             "",
             CHANNEL_TYPE.DIRECT,
           );
@@ -425,12 +433,14 @@ const NewChatModal = () => {
           Math.floor(Math.random() * DUMMY_AVATAR_COLORS.length)
         ];
 
+      const finalName =
+        mode === "chat"
+          ? channelName
+          : channelName || `${DEFAULT_GROUP_NAME} - ${Date.now()}`;
+
       const data = await sdk.groupChannel.createChannel({
         invitedUserIds,
-        name:
-          mode === "chat"
-            ? channelName // set channel name to empty since this is a direct message and allow empty
-            : channelName || `${DEFAULT_GROUP_NAME} - ${Date.now()}`, // set channel name to default group name if not provided
+        name: finalName,
         data: JSON.stringify({
           ...randomColor,
           channelType: channelType,
@@ -947,9 +957,13 @@ const NewChatModal = () => {
                         </View>
                       )}
                     </Avatar>
-                    {isPrivateGroupFlow && (
-                      <Box style={styles.privateGroupIconBadge}>
-                        <Lock size={15} color={tailwindColors.gray[400]} />
+                    {isPublicGroupFlow && (
+                      <Box style={styles.publicGroupIconBadge}>
+                        <Ionicons
+                          name="megaphone"
+                          size={16}
+                          color={tailwindColors.background.white}
+                        />
                       </Box>
                     )}
                   </Box>
@@ -1126,13 +1140,14 @@ const NewChatModal = () => {
                           disabled={!isProjectCreator}
                           onPress={startPublicGroupFlow}
                         >
-                          <Icon
-                            as={Users}
-                            size="md"
-                            className={classNames({
-                              "color-info-500": isProjectCreator,
-                              "color-info-300": !isProjectCreator,
-                            })}
+                          <Ionicons
+                            name="megaphone"
+                            size={20}
+                            color={
+                              isProjectCreator
+                                ? tailwindColors.info[500]
+                                : tailwindColors.info[300]
+                            }
                           />
                           <Text
                             className={classNames({
@@ -1152,10 +1167,10 @@ const NewChatModal = () => {
                             className="flex flex-row items-center gap-4"
                             onPress={startPrivateGroupFlow}
                           >
-                            <Icon
-                              as={Lock}
-                              size="md"
-                              className="color-info-500"
+                            <Ionicons
+                              name="lock-closed"
+                              size={20}
+                              color={tailwindColors.info[500]}
                             />
                             <Text className="text-info-500" size="lg">
                               {t("chat.newPrivateGroup", {

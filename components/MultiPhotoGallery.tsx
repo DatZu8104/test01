@@ -1,13 +1,14 @@
-import { CameraCapturedPicture } from "expo-camera";
 import React from "react";
 import { FlatList } from "react-native";
 
 import PhotoThumbnail from "./PhotoThumbnail";
 
+import type { SelectedMediaItem } from "@/types/media";
+
 interface MultiPhotoGalleryProps {
-  photos: CameraCapturedPicture[];
+  photos: SelectedMediaItem[];
   currentPhotoIndex: number;
-  onSelectPhoto: (index: number, photo: CameraCapturedPicture) => void;
+  onSelectPhoto: (index: number, photo: SelectedMediaItem) => void;
   onDeletePhoto?: (index: number) => void;
   showDeleteIcon?: boolean;
   dimOnSelect?: boolean;
@@ -30,6 +31,7 @@ const MultiPhotoGallery = ({
       renderItem={({ item: photo, index }) => (
         <PhotoThumbnail
           uri={photo.uri || ""}
+          isVideo={photo.mediaType === "video"}
           isSelected={index === currentPhotoIndex}
           onSelect={() => onSelectPhoto(index, photo)}
           onDelete={onDeletePhoto ? () => onDeletePhoto(index) : undefined}

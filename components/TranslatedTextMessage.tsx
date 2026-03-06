@@ -1,26 +1,29 @@
+import type { Pin } from "@/api/keyplans";
 import { Box } from "@/components/ui/box";
 import { Text } from "@/components/ui/text";
 import useMessageTranslation from "@/hooks/useMessageTranslation";
 import { ReactionAddons } from "@/local_packages/uikit-react-native/src";
-import {
-  RegexText,
-  RegexTextPattern,
-} from "@sendbird/uikit-react-native-foundation";
+import { jsonParseWithFallback } from "@/utils";
 import { useSendbirdChat } from "@sendbird/uikit-react-native";
-import {
-  isMyMessage,
-  SendbirdUserMessage,
-  urlRegexStrict,
-} from "@sendbird/uikit-utils";
+import type { RegexTextPattern } from "@sendbird/uikit-react-native-foundation";
+import { RegexText } from "@sendbird/uikit-react-native-foundation";
+import type { SendbirdUserMessage } from "@sendbird/uikit-utils";
+import { isMyMessage, urlRegexStrict } from "@sendbird/uikit-utils";
 import classNames from "classnames";
+import { Image } from "expo-image";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   ActivityIndicator,
-  Image,
   Linking,
   Pressable,
+  Image as RNImage,
   Text as RNText,
+  TouchableOpacity,
+  View,
 } from "react-native";
+import AudioPlayer from "./AudioPlayer";
+import CustomImagePreviewModal from "./CustomImagePreviewModal";
 import TranslateButtonAnimated from "./TranslateButtonAnimated";
 interface TranslatedTextMessageProps {
   firstLanguage: string;
@@ -60,6 +63,56 @@ const TranslatedTextMessage = ({
       return false;
     }
   })();
+
+  // Extract message data
+  const messageData = (() => {
+    try {
+      return message?.data
+        ? (jsonParseWithFallback(message.data, {}) as Record<string, unknown>)
+        : ({} as Record<string, unknown>);
+    } catch {
+      return {} as Record<string, unknown>;
+    }
+  })();
+
+  // Check if message has an image (from camera photo with caption)
+  const imageUrl = ((messageData.thumbnail_url as string | undefined) ||
+    (messageData.photo_url as string | undefined) ||
+    ((messageData.originalMessageInfo as Record<string, unknown> | undefined)
+      ?.thumbnail_url as string | undefined) ||
+    ((messageData.originalMessageInfo as Record<string, unknown> | undefined)
+      ?.photo_url as string | undefined)) as string | undefined;
+  const hasImage = !!imageUrl;
+
+  // Check if message has a pin (from camera photo with pin)
+  const pinData = messageData.pin as Pin | undefined;
+  const hasPin = !!pinData;
+
+  // Check if message has a voice file (from dismissed task suggestion or text message with voice)
+  const voiceFileData = (() => {
+    // Check for voiceFile directly in data
+    if (messageData.voiceFile) {
+      const voiceFile = messageData.voiceFile as {
+        url?: string;
+        uri?: string;
+        object_key?: string;
+        durationMillis?: number;
+      };
+      return voiceFile.url || voiceFile.uri;
+    }
+    // Check originalMessageInfo for voiceFileUri
+    const originalMessageInfo = messageData.originalMessageInfo as
+      | Record<string, unknown>
+      | undefined;
+    if (originalMessageInfo?.voiceFileUri) {
+      return originalMessageInfo.voiceFileUri as string;
+    }
+    return null;
+  })();
+  const hasVoiceFile = !!voiceFileData;
+
+  // State for image preview modal
+  const [isImagePreviewOpen, setIsImagePreviewOpen] = useState(false);
 
   const channelId = channel?.url || "";
   const messageId = message.messageId.toString();
@@ -126,10 +179,54 @@ const TranslatedTextMessage = ({
     },
   ];
 
+  // Don't render image if customType is "image_uploaded" - image is already rendered above
+  const shouldRenderImage = hasImage && message.customType !== "image_uploaded";
+
   return (
     <Box className="relative">
+      {/* Display image if present (for standalone messages, not image_uploaded captions) */}
+      {shouldRenderImage && (
+        <TouchableOpacity
+          activeOpacity={0.9}
+          onPress={() => setIsImagePreviewOpen(true)}
+        >
+          <View className="w-full max-w-[300px] rounded-t-[19px] overflow-hidden bg-[#f0f0f0] relative">
+            <Image
+              source={{ uri: imageUrl }}
+              className="w-full aspect-square"
+              contentFit="cover"
+            />
+            {/* Pin overlay for images with location pins */}
+            {hasPin && (
+              <View
+                className="absolute right-2 bottom-2 w-[60px] h-[60px]"
+                pointerEvents="none"
+              >
+                <RNImage
+                  source={require("@/assets/images/pin.png")}
+                  className="w-full h-full"
+                />
+              </View>
+            )}
+          </View>
+        </TouchableOpacity>
+      )}
+      {/* Image Preview Modal */}
+      {isImagePreviewOpen && imageUrl && (
+        <CustomImagePreviewModal
+          imageUri={imageUrl}
+          onClose={() => setIsImagePreviewOpen(false)}
+          pin={pinData}
+          channel={channel}
+          showPinButton={!!channel}
+          senderName={message?.sender?.nickname}
+          timestamp={message?.createdAt}
+        />
+      )}
       <Box
         className={classNames(`rounded-[19px] p-3 gap-y-2 pb-2 relative`, {
+          "rounded-[0px]": hasImage,
+          "rounded-b-[19px]": hasImage && hasVoiceFile,
           "bg-[#C7EBFC]": isMyMsg,
           "bg-[#EEEEEE]": !isMyMsg,
         })}
@@ -164,6 +261,14 @@ const TranslatedTextMessage = ({
             <Box className="flex-row items-center justify-center gap-2">
               <ActivityIndicator size="small" color="#000000E0" />
             </Box>
+          </Box>
+        )}
+
+        {/* Voice playback if voice file exists */}
+        {hasVoiceFile && (
+          <Box className="mt-2">
+            <Box className="h-[1px] bg-[#00000020] my-1" />
+            <AudioPlayer audioUrl={voiceFileData} />
           </Box>
         )}
       </Box>

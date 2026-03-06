@@ -36,6 +36,7 @@ import {
   usePrefetchGetKeyPlan,
 } from "@/hooks/react-query/useGetKeyplan";
 import useGetProjects from "@/hooks/react-query/useGetProjects";
+import useGetProjectsPaginated from "@/hooks/react-query/useGetProjectsPaginated";
 import { useGetUnreadCounts } from "@/hooks/react-query/useGetUnreadCounts";
 import { usePrefetchUsers } from "@/hooks/react-query/useGetUsers";
 import { useRemoveUserFromProject } from "@/hooks/react-query/useRemoveUserFromProject";
@@ -50,7 +51,7 @@ import { chatState } from "@/recoil/chatState";
 import { languageState } from "@/recoil/languageAtom";
 import { pendingProjectAddedModalState } from "@/recoil/pendingProjectAddedModalState";
 import { projectInvitationState } from "@/recoil/projectInvitationState";
-import { projectState } from "@/recoil/projectState";
+import { loadedProjectsState, projectState } from "@/recoil/projectState";
 import { refreshState } from "@/recoil/refreshState";
 import { searchState } from "@/recoil/searchState";
 import { taskState } from "@/recoil/taskState";
@@ -127,19 +128,27 @@ const styles = StyleSheet.create({
   },
 });
 
+interface HeaderProps {
+  unreadCounts: Record<string, number>;
+  projects: Project[];
+  refetchProjects: () => Promise<QueryObserverResult<GetProjectsResult, Error>>;
+  projectSelectionRef?: React.RefObject<View>;
+  newProjectRef?: React.RefObject<View>;
+  onLoadMore?: () => void;
+  hasMore?: boolean;
+  isFetchingMore?: boolean;
+}
+
 const Header = ({
   unreadCounts,
   projects,
   refetchProjects,
   projectSelectionRef,
   newProjectRef,
-}: {
-  unreadCounts: Record<string, number>;
-  projects: Project[];
-  refetchProjects: () => Promise<QueryObserverResult<GetProjectsResult, Error>>;
-  projectSelectionRef?: React.RefObject<View>;
-  newProjectRef?: React.RefObject<View>;
-}) => {
+  onLoadMore,
+  hasMore,
+  isFetchingMore,
+}: HeaderProps) => {
   const { t } = useTranslation("project");
   const [project, setProject] = useRecoilState(projectState);
   const { animatedStyle, onLayout } = useHeightAnimation();
@@ -152,6 +161,12 @@ const Header = ({
 
   // Check if user has premium role
   const isPremiumUser = isPremium((auth0User?.role as Roles) ?? []);
+
+  const handleEndReached = useCallback(() => {
+    if (hasMore && !isFetchingMore && onLoadMore) {
+      onLoadMore();
+    }
+  }, [hasMore, isFetchingMore, onLoadMore]);
 
   return (
     <Box className="flex-col flex">
@@ -175,9 +190,12 @@ const Header = ({
               scrollEnabled
               horizontal
               data={projects}
+              keyExtractor={(item) => item.id}
               showsHorizontalScrollIndicator={false}
               overScrollMode="always"
               style={{ flex: 1, overflow: "hidden" }}
+              onEndReached={handleEndReached}
+              onEndReachedThreshold={0.5}
               renderItem={({ item: _project, index }) => {
                 const {
                   id: projectId,
@@ -217,20 +235,27 @@ const Header = ({
                   </TouchableOpacity>
                 );
               }}
-              ListFooterComponent={() =>
-                isPremiumUser ? (
-                  <Box className="flex flex-col justify-center items-center w-full h-full">
-                    <TouchableOpacity
-                      onPress={() => {
-                        setIsCreateProjectModalOpen(true);
-                      }}
-                      ref={newProjectRef}
-                    >
-                      <PlusProjectSVG />
-                    </TouchableOpacity>
-                  </Box>
-                ) : null
-              }
+              ListFooterComponent={() => (
+                <HStack className="items-center h-full">
+                  {isFetchingMore && (
+                    <Box className="justify-center items-center px-2">
+                      <LoadingIndicator size={24} hideOverlay />
+                    </Box>
+                  )}
+                  {isPremiumUser && (
+                    <Box className="justify-center items-center">
+                      <TouchableOpacity
+                        onPress={() => {
+                          setIsCreateProjectModalOpen(true);
+                        }}
+                        ref={newProjectRef}
+                      >
+                        <PlusProjectSVG />
+                      </TouchableOpacity>
+                    </Box>
+                  )}
+                </HStack>
+              )}
             />
           </Box>
         </HStack>
@@ -278,10 +303,15 @@ const ProjectsScreen = () => {
 
   const [isScrolled, setIsScrolled] = useState(false);
   const {
-    refetch: refetchProjects,
-    data: projectsData,
+    data: projectsPaginatedData,
     isLoading: projectsLoading,
-  } = useGetProjects();
+    fetchNextPage,
+    hasNextPage,
+    isFetchingNextPage,
+    refetch: refetchProjectsPaginated,
+  } = useGetProjectsPaginated();
+
+  const { refetch: refetchProjects, data: projectsData } = useGetProjects();
 
   const [isScreenFocused, setIsScreenFocused] = useState(false);
   const isScreenFocusedRef = useRef(isScreenFocused);
@@ -319,8 +349,53 @@ const ProjectsScreen = () => {
   usePrefetchUsers(_project?.jiraProjectId || "");
   usePrefetchGetJiraCustomField(_project?.jiraProjectId || "");
 
-  const projects = projectsData?.projects || [];
+  const projects = useMemo(() => {
+    if (!projectsPaginatedData?.pages) return [];
+    const allProjects = projectsPaginatedData.pages.flatMap(
+      (page) => page.projects,
+    );
+    const seen = new Set<string>();
+    return allProjects.filter((project) => {
+      if (seen.has(project.id)) return false;
+      seen.add(project.id);
+      return true;
+    });
+  }, [projectsPaginatedData?.pages]);
+
   const invitations = projectsData?.invitations || [];
+
+  const handleLoadMoreProjects = useCallback(() => {
+    if (hasNextPage && !isFetchingNextPage) {
+      fetchNextPage();
+    }
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage]);
+
+  // Combined refetch for both queries
+  const handleRefetchProjects = useCallback(async () => {
+    const [, refetchProjectsResult] = await Promise.all([
+      refetchProjectsPaginated(),
+      refetchProjects(),
+    ]);
+    return refetchProjectsResult;
+  }, [refetchProjectsPaginated, refetchProjects]);
+
+  // Sync loaded projects to Recoil for use in other screens
+  const setLoadedProjects = useSetRecoilState(loadedProjectsState);
+  useEffect(() => {
+    if (projects.length > 0) {
+      const currentPage = projectsPaginatedData?.pages?.length ?? 0;
+      setLoadedProjects({
+        projects,
+        currentPage,
+        hasMore: hasNextPage ?? false,
+      });
+    }
+  }, [
+    projects,
+    hasNextPage,
+    projectsPaginatedData?.pages?.length,
+    setLoadedProjects,
+  ]);
   const [displayUploadingKeyplan, setDisplayUploadingKeyplan] = useState(false);
   const [isTourVisible, setIsTourVisible] = useState(false);
   const [isWelcomeTourVisible, setIsWelcomeTourVisible] = useState(false);
@@ -367,15 +442,19 @@ const ProjectsScreen = () => {
       invitation.project_id.toString() === _project?.jiraProjectId,
   );
 
-  // Find project by jiraProjectId, fallback to first project only when no project is selected
-  const project = _project
-    ? (projects.find((proj) => proj.jiraProjectId === _project.jiraProjectId) ??
-      _project)
-    : (projects[0] ?? undefined);
+  const project =
+    projects.find((proj) => proj.jiraProjectId === _project?.jiraProjectId) ||
+    projectsData?.projects.find(
+      (proj) => proj.jiraProjectId === _project?.jiraProjectId,
+    ) ||
+    (projects.length > 0 ? projects[0] : undefined);
 
-  // Sync Recoil state with the hydrated project from the server list on first load
+  // Sync _project with found project if they differ
   useEffect(() => {
-    if (!_project && project) {
+    if (
+      project &&
+      (!_project || _project.jiraProjectId !== project.jiraProjectId)
+    ) {
       setProject(project);
     }
   }, [project, _project, setProject]);
@@ -646,6 +725,40 @@ const ProjectsScreen = () => {
     };
   }, [sdk, project?.sendbirdChannelIds?.length, queryClient]);
 
+  useEffect(() => {
+    if (!sdk) return;
+
+    const handlerId = "new-channel-detector";
+    const channelHandler = new GroupChannelHandler({
+      onUserJoined: (channel, user) => {
+        // Check if current user joined the channel
+        // and the channel is not in the current project's channel list
+        if (user.userId === sdk.currentUser?.userId) {
+          const channelNotInProject = !project?.sendbirdChannelIds?.includes(
+            channel.url,
+          );
+          if (channelNotInProject && isScreenFocusedRef.current) {
+            void handleRefetchProjects();
+          }
+        }
+      },
+      // When user is invited to a channel (before accepting)
+      onUserReceivedInvitation: (channel, _inviter, invitees) => {
+        const isCurrentUserInvited = invitees.some(
+          (invitee) => invitee.userId === sdk.currentUser?.userId,
+        );
+        if (isCurrentUserInvited && isScreenFocusedRef.current) {
+          void handleRefetchProjects();
+        }
+      },
+    });
+
+    sdk.groupChannel.addGroupChannelHandler(handlerId, channelHandler);
+
+    return () => {
+      sdk.groupChannel.removeGroupChannelHandler(handlerId);
+    };
+  }, [sdk, project?.sendbirdChannelIds, handleRefetchProjects]);
   // Detect when a channel is deleted and refetch projects if it was in a project
   const handleChannelDeleted = useCallback(
     (channelUrl: string) => {
@@ -659,10 +772,10 @@ const ProjectsScreen = () => {
         Logger.log(
           `Channel ${channelUrl} was deleted and was in project list, refetching projects`,
         );
-        refetchProjects();
+        void handleRefetchProjects();
       }
     },
-    [projects, refetchProjects],
+    [projects, handleRefetchProjects],
   );
 
   useSendbirdChannelEvents({
@@ -691,8 +804,7 @@ const ProjectsScreen = () => {
         try {
           const data = notification.request.content.data || {};
           if (data?.project_id) {
-            // Optionally: refetch projects to get latest invitation data
-            refetchProjects();
+            void handleRefetchProjects();
           }
         } catch (error) {
           Logger.error(
@@ -706,10 +818,13 @@ const ProjectsScreen = () => {
     return () => {
       Notifications.removeNotificationSubscription(receivedListener);
     };
-  }, []);
+  }, [handleRefetchProjects]);
+
+  // Check Sendbird ready before navigating via deep links
+  const isSendbirdReady = !!sdk?.currentUser;
 
   useEffect(() => {
-    if (chat.idFromNotiffication) {
+    if (chat.idFromNotiffication && isSendbirdReady) {
       router.navigate({
         pathname: "/channel/[id]",
         params: { id: chat.idFromNotiffication },
@@ -751,7 +866,7 @@ const ProjectsScreen = () => {
         });
       } else {
         // Project not in cache - WebSocket may not have updated yet, refetch to get fresh data
-        refetchProjects()
+        handleRefetchProjects()
           .then((response) => {
             const freshProjects = response.data?.projects || [];
 
@@ -780,7 +895,8 @@ const ProjectsScreen = () => {
     task.idFromNotification,
     projectInvitation.projectIdFromNotification,
     projects,
-    refetchProjects,
+    handleRefetchProjects,
+    isSendbirdReady,
   ]);
 
   const channelIds =
@@ -822,9 +938,12 @@ const ProjectsScreen = () => {
             <Header
               unreadCounts={unreadCounts}
               projects={projects}
-              refetchProjects={refetchProjects}
+              refetchProjects={handleRefetchProjects}
               projectSelectionRef={projectSelectionRef}
               newProjectRef={newProjectRef}
+              onLoadMore={handleLoadMoreProjects}
+              hasMore={hasNextPage}
+              isFetchingMore={isFetchingNextPage}
             />
           </Container>
 
@@ -838,7 +957,7 @@ const ProjectsScreen = () => {
                     status: "accepted",
                   });
 
-                  await refetchProjects();
+                  await handleRefetchProjects();
 
                   // Set the joined project as active
                   const joinedProject = projectsData?.projects.find(
@@ -1009,7 +1128,7 @@ const ProjectsScreen = () => {
                         return (
                           <TouchableOpacity
                             onPress={props.onPress}
-                            className="pt-4"
+                            className="pt-2"
                             ref={
                               props.channel.url === channelIds[0]
                                 ? chatChannelRef
@@ -1485,8 +1604,7 @@ const ProjectsScreen = () => {
                 projectId: selectedProjectForModal.jiraProjectId,
                 userId: currentUser.user_uuid,
               });
-              // Refetch projects after leaving
-              const updatedProjectsData = await refetchProjects();
+              const updatedProjectsData = await handleRefetchProjects();
               const updatedProjects = updatedProjectsData.data?.projects || [];
 
               // Select first project if available

@@ -1,6 +1,7 @@
 import type { Keyplan, Pin } from "@/api/keyplans";
 import Logger from "@/api/Logger";
 import { patchPhotoPin } from "@/api/photos";
+import type { PatchPhotoPinRequest, PatchPhotoPinResponse } from "@/api/photos";
 import AddToTaskSuccessNotification from "@/components/AddToTaskSuccessNotification";
 import AddPinIcon from "@/components/svg/AddPinIcon";
 import ListPlusIcon from "@/components/svg/ListPlusIcon";
@@ -13,16 +14,19 @@ import { ZoomableImageView } from "@/local_packages/uikit-react-native/src/compo
 import type { SendbirdFileMessage } from "@/local_packages/uikit-utils/src";
 import { projectState } from "@/recoil/projectState";
 import { tempAtom } from "@/recoil/tempState";
+import type { SelectedMediaItem } from "@/types/media";
 import { jsonParseWithFallback } from "@/utils";
+import { getViewUrlCached } from "@/utils/viewUrlCache";
 import { Ionicons } from "@expo/vector-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { format, isToday, isYesterday } from "date-fns";
 import { BlurView } from "expo-blur";
-import type { CameraCapturedPicture } from "expo-camera";
+
 import * as FileSystem from "expo-file-system";
 import * as MediaLibrary from "expo-media-library";
 import { router } from "expo-router";
 import * as Sharing from "expo-sharing";
+import { useVideoPlayer, VideoView } from "expo-video";
 import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -54,18 +58,24 @@ import { VStack } from "./ui/vstack";
 
 type CustomImagePreviewModalProps = {
   imageUri: string;
+  mediaType?: "image" | "video";
   senderName?: string;
   timestamp?: number | string;
   onClose: () => void;
-  pin?: Pin; // Pin object if image has pin, undefined if no pin
-  onPinPress?: () => void; // Callback when pin is pressed
-  fileMessage?: SendbirdFileMessage; // SendbirdFileMessage to update with pin data
-  channel?: GroupChannel; // Sendbird channel to update message
+  pin?: Pin;
+  onPinPress?: () => void;
+  fileMessage?: SendbirdFileMessage;
+  channel?: GroupChannel;
   onMessageUpdated?: (updatedMessage: SendbirdFileMessage | null) => void;
-  showPinButton?: boolean; // Show/hide pin button (default: true)
-  galleryImages?: string[]; // Array of image URLs in the same gallery
-  /** S3 object key of the image (from message data), for cache/identity when opening modal */
+  showPinButton?: boolean;
+  galleryImages?: string[];
+  /** URLs within galleryImages that are videos (used to show video player per item) */
+  galleryVideoUrls?: string[];
+  /** Map from display/thumbnail URL to actual playback URL for videos */
+  galleryPlaybackUrls?: Record<string, string>;
   imageObjectKey?: string;
+  onDelete?: () => void;
+  isDeleting?: boolean;
 };
 const MODAL_CLOSE_DELAY = 300;
 const formatMessageTimestamp = (
@@ -106,8 +116,96 @@ const hasPin = (pin?: Pin): boolean => {
   return !!(pin && (pin.id || pin.keyplan_id));
 };
 
+const PIN_LINK_RETRY_DELAYS_MS = [300, 600, 900];
+
+const waitFor = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+const getNonEmptyString = (value: unknown): string | undefined => {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+};
+
+const buildPatchPhotoPinPayload = ({
+  pinId,
+  imageObjectKey,
+  messageData,
+}: {
+  pinId: number;
+  imageObjectKey?: string;
+  messageData: Record<string, unknown>;
+}): PatchPhotoPinRequest | null => {
+  const cfImageId =
+    getNonEmptyString(messageData.cfImageId) ||
+    getNonEmptyString(messageData.cf_image_id);
+  if (cfImageId) {
+    return { pinId, cfImageId };
+  }
+
+  const providerMediaId =
+    getNonEmptyString(messageData.providerMediaId) ||
+    getNonEmptyString(messageData.provider_media_id);
+  if (providerMediaId) {
+    return { pinId, providerMediaId };
+  }
+
+  const objectKey =
+    getNonEmptyString(imageObjectKey) ||
+    getNonEmptyString(messageData.objectKey) ||
+    getNonEmptyString(messageData.object_key) ||
+    getNonEmptyString(messageData.s3ObjectKey);
+  if (objectKey) {
+    return { pinId, objectKey };
+  }
+
+  return null;
+};
+
+const patchPhotoPinWithRetry = async (
+  payload: PatchPhotoPinRequest,
+): Promise<PatchPhotoPinResponse> => {
+  let response: PatchPhotoPinResponse = { affectedRows: 0 };
+  let lastError: unknown = null;
+
+  for (
+    let attempt = 0;
+    attempt <= PIN_LINK_RETRY_DELAYS_MS.length;
+    attempt += 1
+  ) {
+    try {
+      response = await patchPhotoPin(payload);
+      const affectedRows = response.affectedRows;
+      if (typeof affectedRows === "number" && affectedRows > 0) {
+        return response;
+      }
+    } catch (error) {
+      lastError = error;
+    }
+
+    if (attempt < PIN_LINK_RETRY_DELAYS_MS.length) {
+      await waitFor(PIN_LINK_RETRY_DELAYS_MS[attempt] ?? 0);
+    }
+  }
+
+  if (lastError) {
+    throw lastError;
+  }
+
+  return {
+    ...response,
+    affectedRows: 0,
+  };
+};
+
 const CustomImagePreviewModal = ({
   imageUri,
+  mediaType = "image",
   senderName,
   timestamp,
   onClose,
@@ -117,7 +215,11 @@ const CustomImagePreviewModal = ({
   channel,
   showPinButton = true,
   galleryImages = [],
+  galleryVideoUrls = [],
+  galleryPlaybackUrls = {},
   imageObjectKey,
+  onDelete,
+  isDeleting = false,
 }: CustomImagePreviewModalProps) => {
   // Use window dimensions for iOS, screen dimensions for Android (to include navigation bar)
   const windowDimensions = useWindowDimensions();
@@ -147,9 +249,51 @@ const CustomImagePreviewModal = ({
       : 0;
   const [currentGalleryIndex, setCurrentGalleryIndex] =
     useState(initialGalleryIndex);
+  const [resolvedImageUri, setResolvedImageUri] = useState(imageUri);
+
+  useEffect(() => {
+    setResolvedImageUri(imageUri);
+    if (!imageObjectKey) return;
+
+    let cancelled = false;
+    const sourceType = mediaType === "video" ? "media" : "photo";
+    getViewUrlCached(imageObjectKey, sourceType)
+      .then((response) => {
+        if (!cancelled && response.url) {
+          setResolvedImageUri(response.url);
+        }
+      })
+      .catch((error) => {
+        Logger.error("[ImagePreview] Failed to refresh presigned URL", error);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [imageUri, imageObjectKey, mediaType]);
+
   const currentImageUri = isGallery
-    ? galleryImages[currentGalleryIndex] || imageUri
-    : imageUri;
+    ? galleryImages[currentGalleryIndex] || resolvedImageUri
+    : resolvedImageUri;
+  const videoUrlSet = React.useMemo(
+    () => new Set(galleryVideoUrls),
+    [galleryVideoUrls],
+  );
+  const isVideo = isGallery
+    ? videoUrlSet.has(currentImageUri)
+    : mediaType === "video";
+  const videoSource = isVideo
+    ? galleryPlaybackUrls[currentImageUri] || currentImageUri
+    : null;
+  const activeMediaUri = isVideo && videoSource ? videoSource : currentImageUri;
+  const videoPlayer = useVideoPlayer(videoSource, (player) => {
+    player.loop = false;
+  });
+
+  useEffect(() => {
+    if (videoPlayer && videoSource) {
+      videoPlayer.play();
+    }
+  }, [videoPlayer, videoSource]);
   const [uploadedTaskName, setUploadedTaskName] = useState("");
   const [uploadedTaskId, setUploadedTaskId] = useState("");
   const displayTimestamp = timestamp
@@ -201,21 +345,39 @@ const CustomImagePreviewModal = ({
       // Remove query string (e.g., ?auth=...) before extracting extension
       // Link existing uploaded image (by object key) to the newly created pin.
       const pinId = pinResponse?.pin?.insertId;
+      const currentData = jsonParseWithFallback(
+        fileMessage?.data,
+        {},
+      ) as Record<string, unknown>;
 
       if (!project) {
         throw new Error("Project is required for pin creation");
       }
 
-      if (pinId && imageObjectKey) {
-        await patchPhotoPin({
-          objectKey: imageObjectKey,
+      if (pinId) {
+        const pinLinkPayload = buildPatchPhotoPinPayload({
           pinId,
+          imageObjectKey,
+          messageData: currentData,
         });
+
+        if (pinLinkPayload) {
+          const linkResponse = await patchPhotoPinWithRetry(pinLinkPayload);
+          if (linkResponse.affectedRows === 0) {
+            Logger.log(
+              "[ImagePreview] patchPhotoPin affectedRows=0 after retries, refreshing pins",
+              {
+                pinId,
+              },
+            );
+            await queryClient.invalidateQueries({ queryKey: [GET_PINS] });
+            await queryClient.refetchQueries({ queryKey: [GET_PINS] });
+          }
+        }
       }
       // Update message data with pin if fileMessage and channel are provided
       if (fileMessage && channel) {
         // Merge with existing data to preserve other properties (e.g., transcript, task, etc.)
-        const currentData = jsonParseWithFallback(fileMessage.data, {});
         const pinData = {
           ...coordinate,
           keyplan_id: coordinate.keyplan_id,
@@ -360,11 +522,17 @@ const CustomImagePreviewModal = ({
         return;
       }
 
-      const fileUri = `${FileSystem.cacheDirectory}image_${Date.now()}.jpg`;
-      const { uri } = await FileSystem.downloadAsync(imageUri, fileUri);
+      const ext = isVideo ? "mp4" : "jpg";
+      const fileUri = `${FileSystem.cacheDirectory}media_${Date.now()}.${ext}`;
+      const { uri } = await FileSystem.downloadAsync(activeMediaUri, fileUri);
       await MediaLibrary.saveToLibraryAsync(uri);
 
-      Alert.alert(t("imagePreview.success"), t("imagePreview.downloadSuccess"));
+      Alert.alert(
+        t("imagePreview.success"),
+        isVideo
+          ? t("imagePreview.downloadVideoSuccess")
+          : t("imagePreview.downloadSuccess"),
+      );
       setIsMenuOpen(false);
     } catch (error) {
       Logger.error("Error downloading image:", error);
@@ -375,7 +543,10 @@ const CustomImagePreviewModal = ({
   };
 
   const handleDelete = () => {
-    // TODO: Implement delete functionality
+    setIsMenuOpen(false);
+    if (onDelete) {
+      onDelete();
+    }
   };
 
   const handleShare = async () => {
@@ -383,11 +554,13 @@ const CustomImagePreviewModal = ({
       if (!(await Sharing.isAvailableAsync())) {
         return;
       }
-      const fileUri = `${FileSystem.cacheDirectory}image_${Date.now()}.jpg`;
-      const { uri } = await FileSystem.downloadAsync(imageUri, fileUri);
+      const ext = isVideo ? "mp4" : "jpg";
+      const mimeType = isVideo ? "video/mp4" : "image/jpeg";
+      const fileUri = `${FileSystem.cacheDirectory}media_${Date.now()}.${ext}`;
+      const { uri } = await FileSystem.downloadAsync(activeMediaUri, fileUri);
 
       await Sharing.shareAsync(uri, {
-        mimeType: "image/jpeg",
+        mimeType,
         dialogTitle: t("imagePreview.shareImageTitle"),
       });
     } catch (error) {
@@ -542,7 +715,7 @@ const CustomImagePreviewModal = ({
               </TouchableOpacity>
 
               <TouchableOpacity
-                disabled={true}
+                disabled={!onDelete || isDeleting}
                 onPress={handleDelete}
                 className="flex-row items-center px-4 py-3"
                 activeOpacity={0.7}
@@ -553,15 +726,22 @@ const CustomImagePreviewModal = ({
                     width: 16,
                     height: 16,
                     marginRight: 12,
-                    tintColor: "#E63535",
+                    tintColor: isDeleting ? "#9CA3AF" : "#E63535",
                   }}
                 />
                 <Text
                   className="text-base font-normal"
-                  style={{ color: "#E63535" }}
+                  style={{ color: isDeleting ? "#9CA3AF" : "#E63535" }}
                 >
                   {t("imagePreview.delete")}
                 </Text>
+                {isDeleting && (
+                  <ActivityIndicator
+                    size="small"
+                    color="#E63535"
+                    style={{ marginLeft: 8 }}
+                  />
+                )}
               </TouchableOpacity>
             </Box>
           </>
@@ -613,24 +793,36 @@ const CustomImagePreviewModal = ({
           </>
         )}
 
-        {/* Image Content */}
+        {/* Media Content */}
         <Box style={StyleSheet.absoluteFillObject}>
-          <ZoomableImageView
-            style={StyleSheet.absoluteFillObject}
-            source={{ uri: currentImageUri }}
-            resizeMode="contain"
-            onLoadEnd={() => {}}
-            zoomProps={{
-              minZoom: 0.2,
-              maxZoom: 4,
-              animatePin: false,
-            }}
-            onPress={handleImageTap}
-          />
+          {isVideo ? (
+            <View style={[StyleSheet.absoluteFillObject, { zIndex: 1 }]}>
+              <VideoView
+                player={videoPlayer}
+                style={{ width: "100%", height: "100%" }}
+                nativeControls
+                contentFit="contain"
+                allowsPictureInPicture={false}
+              />
+            </View>
+          ) : (
+            <ZoomableImageView
+              style={StyleSheet.absoluteFillObject}
+              source={{ uri: currentImageUri }}
+              resizeMode="contain"
+              onLoadEnd={() => {}}
+              zoomProps={{
+                minZoom: 0.2,
+                maxZoom: 4,
+                animatePin: false,
+              }}
+              onPress={handleImageTap}
+            />
+          )}
         </Box>
 
-        {/* Pin Overlay - Show pin icon if has pin, otherwise show "Pin to Plan" button */}
-        {showPinButton && (
+        {/* Pin Overlay - hidden for videos */}
+        {showPinButton && !isVideo && (
           <Animated.View
             style={{
               position: "absolute",
@@ -704,7 +896,12 @@ const CustomImagePreviewModal = ({
           >
             <MultiPhotoGallery
               photos={galleryImages.map(
-                (uri) => ({ uri }) as CameraCapturedPicture,
+                (uri) =>
+                  ({
+                    uri,
+                    width: 0,
+                    height: 0,
+                  }) as SelectedMediaItem,
               )}
               currentPhotoIndex={currentGalleryIndex}
               onSelectPhoto={(index) => {
@@ -786,7 +983,9 @@ const CustomImagePreviewModal = ({
         />
       )}
 
-      {isCreatingPin && <LoadingIndicator mode="light" overlay />}
+      {(isCreatingPin || isDeleting) && (
+        <LoadingIndicator mode="light" overlay />
+      )}
 
       {isTaskSelectionOpen && (
         <ExistingTaskModal

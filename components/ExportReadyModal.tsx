@@ -288,8 +288,12 @@ const ExportReadyModal = () => {
           exportedFile.presigned_url
         ) {
           setShowExportModal(false);
+          if (reopenTimeoutRef.current) {
+            clearTimeout(reopenTimeoutRef.current);
+          }
           reopenTimeoutRef.current = setTimeout(() => {
             setShowExportModal(true);
+            reopenTimeoutRef.current = null;
           }, 50);
         }
       }
@@ -297,10 +301,6 @@ const ExportReadyModal = () => {
 
     return () => {
       subscription.remove();
-      if (reopenTimeoutRef.current) {
-        clearTimeout(reopenTimeoutRef.current);
-        reopenTimeoutRef.current = null;
-      }
     };
   }, [
     exportedFile.presigned_url,
@@ -312,6 +312,10 @@ const ExportReadyModal = () => {
 
   useEffect(() => {
     return () => {
+      if (reopenTimeoutRef.current) {
+        clearTimeout(reopenTimeoutRef.current);
+        reopenTimeoutRef.current = null;
+      }
       if (downloadResumableRef.current) {
         downloadResumableRef.current.pauseAsync();
         downloadResumableRef.current = null;

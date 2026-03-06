@@ -3,7 +3,8 @@ import { sendAnthropicRequest } from "@/api/anthropicAPI";
 import type { Pin } from "@/api/keyplans";
 import Logger from "@/api/Logger";
 import type { Project } from "@/api/projects";
-import { getViewUrl, uploadFileToS3 } from "@/api/s3";
+import type { S3UploadMetadata } from "@/api/s3";
+import { uploadFileToS3, uploadImageToCloudflare } from "@/api/s3";
 import {
   compressVideoForSendbird,
   getFileSizeInMB,
@@ -16,8 +17,10 @@ import { createTask, getTaskById, isTaskDone, updateTask } from "@/api/task";
 import { speechToText } from "@/api/Transcriptions";
 import AnimatedKeyboardAvoidingView from "@/components/AnimatedKeyboardAvoidingView";
 import AudioMessageRenderer from "@/components/AudioMessageRenderer";
+import AudioPlayer from "@/components/AudioPlayer";
 import CustomGroupChannelHeader from "@/components/CustomGroupChannelHeader";
 import CustomImagePreviewModal from "@/components/CustomImagePreviewModal";
+import type { GalleryMediaItem } from "@/components/ImageGridView";
 import ImageGridView from "@/components/ImageGridView";
 import type { ChannelTask } from "@/components/IssueChipPopover";
 import IssueChipPopover from "@/components/IssueChipPopover";
@@ -54,7 +57,9 @@ import {
 import useGetCurrentUser from "@/hooks/react-query/useGetCurrentUser";
 import { useGetJiraCustomField } from "@/hooks/react-query/useGetJiraCustomField";
 import useGetProjects from "@/hooks/react-query/useGetProjects";
+import { buildRequiredCloudflareImageUrls } from "@/utils/cloudflareImages";
 import { getFeatureFlag } from "@/utils/featureFlagStorage";
+import { getViewUrlCached } from "@/utils/viewUrlCache";
 // ==================== MIGRATION IMPORT START ====================
 // TODO: Remove this import after full migration to backend channel tasks API
 import {
@@ -78,6 +83,7 @@ import { mediaJobUpdatesState } from "@/recoil/mediaJobUpdatesState";
 import { messageState } from "@/recoil/messageState";
 import { projectState } from "@/recoil/projectState";
 import { tempAtom } from "@/recoil/tempState";
+import type { SelectedMediaItem } from "@/types/media";
 import { getChannelByChannelUrl, jsonParseWithFallback } from "@/utils";
 import {
   deleteChannelMediaJob,
@@ -89,6 +95,7 @@ import {
 } from "@/utils/channelMediaJobStorage";
 import { getTranslation } from "@/utils/translationStorage";
 import { EvilIcons } from "@expo/vector-icons";
+import { useIsFocused } from "@react-navigation/native";
 import type { GroupChannelExternalControlRef } from "@sendbird/uikit-react-native";
 import {
   createGroupChannelFragment,
@@ -119,6 +126,7 @@ import {
   Platform,
   Image as RNImage,
   ScrollView,
+  StyleSheet,
   TouchableOpacity,
   View,
 } from "react-native";
@@ -128,6 +136,38 @@ import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { runOnJS } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRecoilState, useRecoilValue } from "recoil";
+
+// Component to handle voice file playback
+// Note: We rely on WebSocket updates to provide the S3 URL
+// If URL is not available, we can't fetch it manually (backend doesn't support it)
+// So we only render if we have a valid URL or URI
+const VoiceFilePlayer = ({
+  voiceFile,
+}: {
+  voiceFile: {
+    url?: string;
+    uri?: string;
+    object_key?: string;
+    durationMillis?: number;
+  };
+}) => {
+  // Prioritize S3 URL over local URI
+  // If we only have object_key but no URL, we can't play it (need to wait for WebSocket)
+  const audioUrl = voiceFile.url || voiceFile.uri;
+
+  if (!audioUrl) {
+    // If we have object_key but no URL/URI, the WebSocket update hasn't arrived yet
+    // We could show a loading state, but for now just don't render
+    return null;
+  }
+
+  return (
+    <View className="mt-2">
+      <Box className="h-[1px] bg-[#00000020] my-1" />
+      <AudioPlayer audioUrl={audioUrl} />
+    </View>
+  );
+};
 
 // Extend SendbirdMessage type to include translations
 interface MessageWithTranslations {
@@ -150,9 +190,21 @@ const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-5-20250929";
 const DEFAULT_ASPECT_RATIO = 1;
 const MIN_ASPECT_RATIO = 0.71; // 1:1.4 (tall)
 const MAX_ASPECT_RATIO = 2; // 2:1 (wide)
+const CLOUDFLARE_RETRY_OVERLAY_COLOR = "rgba(0, 0, 0, 0.2)";
 
 // Global cache for aspect ratios to prevent flicker on re-renders
 const aspectRatioCache: Record<string, number> = {};
+const dynamicImageStyles = StyleSheet.create({
+  retryOverlayContainer: {
+    width: "100%",
+  },
+  retryOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    justifyContent: "center",
+    alignItems: "center",
+    backgroundColor: CLOUDFLARE_RETRY_OVERLAY_COLOR,
+  },
+});
 
 const getAspectRatioFromCache = (uri: string): number | undefined => {
   return aspectRatioCache[uri];
@@ -178,11 +230,17 @@ const getAspectRatioByObjectKey = (objectKey: string): number | undefined => {
 const DynamicImage = ({
   uri,
   objectKey,
+  sourceType = "photo",
+  onUrlRefreshed,
+  enableRetryWithoutObjectKey = false,
   style,
   ...props
 }: {
   uri: string;
   objectKey?: string;
+  sourceType?: "photo" | "media";
+  onUrlRefreshed?: (response: { url: string; thumbnail_url?: string }) => void;
+  enableRetryWithoutObjectKey?: boolean;
   style?: any;
   [key: string]: any;
 }) => {
@@ -195,9 +253,38 @@ const DynamicImage = ({
   const [aspectRatio, setAspectRatio] = useState<number>(
     cachedByObjectKey ?? cachedByUri ?? DEFAULT_ASPECT_RATIO,
   );
+  const [currentUri, setCurrentUri] = useState(uri);
+  const hasRetried = useRef(false);
+  const [isRetryingCloudflareImage, setIsRetryingCloudflareImage] =
+    useState(false);
+  const cloudflareRetryTimer = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const cloudflareRetryCount = useRef(0);
+  const MAX_CLOUDFLARE_RETRY_COUNT = 3;
 
   useEffect(() => {
-    if (!uri) return;
+    setCurrentUri(uri);
+    hasRetried.current = false;
+    cloudflareRetryCount.current = 0;
+    setIsRetryingCloudflareImage(false);
+    if (cloudflareRetryTimer.current) {
+      clearTimeout(cloudflareRetryTimer.current);
+      cloudflareRetryTimer.current = null;
+    }
+  }, [uri]);
+
+  useEffect(() => {
+    return () => {
+      if (cloudflareRetryTimer.current) {
+        clearTimeout(cloudflareRetryTimer.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const targetUri = currentUri;
+    if (!targetUri) return;
 
     // If we have a cached value from object_key, use it (most reliable for upload->uploaded transition)
     if (objectKey) {
@@ -208,21 +295,21 @@ const DynamicImage = ({
       }
     }
     // Skip if already cached by URI
-    const cached = getAspectRatioFromCache(uri);
+    const cached = getAspectRatioFromCache(targetUri);
     if (cached) {
       setAspectRatio(cached);
       return;
     }
 
     RNImage.getSize(
-      uri,
+      targetUri,
       (width, height) => {
         if (width > 0 && height > 0) {
           const ratio = Math.min(
             Math.max(width / height, MIN_ASPECT_RATIO),
             MAX_ASPECT_RATIO,
           );
-          setAspectRatioInCache(uri, ratio);
+          setAspectRatioInCache(targetUri, ratio);
           if (objectKey) {
             setAspectRatioByObjectKey(objectKey, ratio);
           }
@@ -233,14 +320,70 @@ const DynamicImage = ({
         setAspectRatio(DEFAULT_ASPECT_RATIO);
       },
     );
-  }, [uri, objectKey]);
+  }, [currentUri, objectKey]);
+
+  const handleError = () => {
+    if (objectKey && !hasRetried.current) {
+      hasRetried.current = true;
+
+      getViewUrlCached(objectKey, sourceType)
+        .then((response) => {
+          const newUri = response.thumbnail_url || response.url;
+          if (newUri) {
+            setCurrentUri(newUri);
+            onUrlRefreshed?.(response);
+          }
+        })
+        .catch((error) => {
+          Logger.error(
+            `[DynamicImage] Failed to refresh presigned URL for ${objectKey}`,
+            error,
+          );
+        });
+      return;
+    }
+
+    if (
+      !objectKey &&
+      enableRetryWithoutObjectKey &&
+      cloudflareRetryCount.current < MAX_CLOUDFLARE_RETRY_COUNT
+    ) {
+      cloudflareRetryCount.current += 1;
+      const delayMs = cloudflareRetryCount.current * 1000;
+      setIsRetryingCloudflareImage(true);
+
+      if (cloudflareRetryTimer.current) {
+        clearTimeout(cloudflareRetryTimer.current);
+      }
+
+      cloudflareRetryTimer.current = setTimeout(() => {
+        const separator = uri.includes("?") ? "&" : "?";
+        const retryBuster = `cf_retry=${Date.now()}_${cloudflareRetryCount.current}`;
+        setCurrentUri(`${uri}${separator}${retryBuster}`);
+      }, delayMs);
+      return;
+    }
+
+    setIsRetryingCloudflareImage(false);
+  };
 
   return (
-    <Image
-      source={{ uri }}
-      style={[{ width: "100%", aspectRatio }, style]}
-      {...props}
-    />
+    <View style={dynamicImageStyles.retryOverlayContainer}>
+      <Image
+        source={{ uri: currentUri }}
+        style={[{ width: "100%", aspectRatio }, style]}
+        onLoadEnd={() => {
+          setIsRetryingCloudflareImage(false);
+        }}
+        onError={handleError}
+        {...props}
+      />
+      {isRetryingCloudflareImage && (
+        <View style={dynamicImageStyles.retryOverlay} pointerEvents="none">
+          <LoadingIndicator hideOverlay size={28} mode="light" />
+        </View>
+      )}
+    </View>
   );
 };
 
@@ -372,6 +515,7 @@ export default function Index() {
   const { t: tProject } = useTranslation("project");
   const { t: tChat } = useTranslation("chat");
   const { channel, channelUrl, id, startingPoint } = getChannelByChannelUrl();
+  const isChannelScreenFocused = useIsFocused();
   const [, setMessage] = useRecoilState(messageState);
   const [messagePhoto, setMessagePhoto] = useState<string>();
   const deleteMessageRef = useRef<any>(null);
@@ -379,9 +523,14 @@ export default function Index() {
     null,
   );
   const [galleryImages, setGalleryImages] = useState<string[]>([]);
-  const galleryMessagesRef = useRef<Map<string, string[]>>(new Map());
-  // Track processing images by galleryId (similar to galleryMessagesRef but for processing state)
-  const processingGalleryRef = useRef<Map<string, string[]>>(new Map());
+  const [galleryVideoUrls, setGalleryVideoUrls] = useState<string[]>([]);
+  const [galleryPlaybackUrls, setGalleryPlaybackUrls] = useState<
+    Record<string, string>
+  >({});
+  const galleryMessagesRef = useRef<Map<string, GalleryMediaItem[]>>(new Map());
+  const processingGalleryRef = useRef<Map<string, GalleryMediaItem[]>>(
+    new Map(),
+  );
   const [pinFileMessage, setPinFileMessage] =
     useState<SendbirdFileMessage | null>();
   const processedSitewalkUUIDs = useRef<Record<string, boolean>>({});
@@ -569,8 +718,12 @@ export default function Index() {
 
   const { messageLanguage, secondLanguage, voiceLanguage, inAppLanguage } =
     useRecoilValue(languageState);
-  const [photo, setPhoto] = useState<CameraCapturedPicture>();
+  const [photo, setPhoto] = useState<SelectedMediaItem>();
   const [pin, setPin] = useState<Pin>();
+  const [voiceFileUri, setVoiceFileUri] = useState<string | undefined>();
+  const [voiceDurationMillis, setVoiceDurationMillis] = useState<
+    number | undefined
+  >();
   const [, setChannel] = useRecoilState(chatState);
   const [temp, setTemp] = useRecoilState(tempAtom);
 
@@ -591,6 +744,8 @@ export default function Index() {
     useState(false);
   const [isProcessingAudio, setIsProcessingAudio] = useState(false);
   const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [isLoadingFromPhotoLibrary, setIsLoadingFromPhotoLibrary] =
+    useState(false);
   const [pendingTaskSuggestionMessageId, setPendingTaskSuggestionMessageId] =
     useState<number | null>(null);
   const processedClientMediaJobs = useRef<Record<string, boolean>>({});
@@ -601,6 +756,7 @@ export default function Index() {
           kind: "video_uuid";
           file: LocalFileLike;
           projectId?: number;
+          galleryId?: string;
         }
       | {
           kind: "sitewalk_uuid";
@@ -611,6 +767,7 @@ export default function Index() {
           kind: "image_s3";
           imageUri: string;
           messageText?: string;
+          galleryId?: string;
         }
       | {
           kind: "audio_transcript";
@@ -641,6 +798,29 @@ export default function Index() {
   >({});
   // Track messages that have been checked for URL expiry to avoid duplicate checks
   const urlCheckedMessages = useRef<Set<number>>(new Set());
+  // Serial queue for Sendbird updateUserMessage to avoid rate limiting (3 req/s)
+  const updateQueue = useRef<Promise<void>>(Promise.resolve());
+  // Keep a ref to channel so deferred callbacks always read the latest value
+  const channelRef = useRef(channel);
+  channelRef.current = channel;
+  const enqueueMessageUpdate = useCallback(
+    (messageId: number, data: string): Promise<void> => {
+      const task = updateQueue.current
+        .then(
+          () => new Promise<void>((r) => setTimeout(r, 500)), // 500ms gap between updates
+        )
+        .then(() => {
+          const ch = channelRef.current;
+          if (!ch) return;
+          return ch
+            .updateUserMessage(messageId, { data })
+            .then(() => undefined);
+        });
+      updateQueue.current = task.catch(() => undefined); // keep queue alive on error
+      return task;
+    },
+    [],
+  );
 
   const createClientMediaJobId = (): string =>
     `${Date.now()}_${Math.random().toString(16).slice(2)}`;
@@ -656,7 +836,7 @@ export default function Index() {
     return JSON.stringify({ ...base, ...patch });
   };
 
-  // Check if URL has expired (7 days) and refresh if needed
+  // Check if URL has expired (48 hours) and refresh if needed
   const checkAndRefreshUrl = async (
     message: SendbirdUserMessage,
     sourceType: "photo" | "media",
@@ -676,20 +856,23 @@ export default function Index() {
     const objectKey = (data.object_key || data.s3ObjectKey) as
       | string
       | undefined;
+
+    if (!objectKey) return;
+
+    // Check if URL has expired (presigned URLs expire after 48 hours)
+    // Use url_created_at if available, otherwise fall back to message creation time
     const urlCreatedAt = data.url_created_at as string | undefined;
-
-    if (!objectKey || !urlCreatedAt) return;
-
-    // Check if URL has expired (7 days = 7 * 24 * 60 * 60 * 1000 ms)
-    const createdAt = new Date(urlCreatedAt).getTime();
+    const createdAt = urlCreatedAt
+      ? new Date(urlCreatedAt).getTime()
+      : message.createdAt;
     const now = Date.now();
-    const sevenDaysInMs = 7 * 24 * 60 * 60 * 1000;
-    const isExpired = now - createdAt >= sevenDaysInMs;
+    const expiryMs = 48 * 60 * 60 * 1000; // 48 hours
+    const isExpired = now - createdAt >= expiryMs;
 
     if (isExpired) {
       try {
         // Call API to get new URL
-        const response = await getViewUrl(objectKey, sourceType);
+        const response = await getViewUrlCached(objectKey, sourceType);
         // Merge with existing data to preserve all fields (pin, file, transcript, task, etc.)
         const updatedData: Record<string, unknown> = {
           ...data, // Preserve all existing data including pin, file, transcript, etc.
@@ -708,10 +891,14 @@ export default function Index() {
             updatedData.thumbnail_url = response.thumbnail_url;
         }
 
-        // Update message with new URLs
-        await channel.updateUserMessage(message.messageId, {
-          data: JSON.stringify(updatedData),
-        });
+        // Only the message sender can update the message metadata
+        const isSender = (message as SendableMessage).sender?.userId === userId;
+        if (isSender) {
+          await enqueueMessageUpdate(
+            message.messageId,
+            JSON.stringify(updatedData),
+          );
+        }
 
         Logger.log(
           `[Channel] Refreshed expired URL for ${sourceType}:`,
@@ -1040,12 +1227,14 @@ export default function Index() {
     void (async () => {
       for (const [objectKey, update] of entries) {
         // Entry key is object_key (from WebSocketProvider)
-        // Find pendingJob by object_key
+        // Find pendingJob by object_key (could be image or voice file)
         let pendingJob:
           | (typeof pendingWebSocketMediaJobs.current)[string]
           | undefined;
         let matchedClientMediaJobId: string | undefined;
-        // Find job with matching objectKey
+        let isVoiceFileUpdate = false;
+
+        // First, try to find job with matching objectKey (for images)
         for (const [id, job] of Object.entries(
           pendingWebSocketMediaJobs.current,
         )) {
@@ -1053,6 +1242,99 @@ export default function Index() {
             pendingJob = job;
             matchedClientMediaJobId = id;
             break;
+          }
+        }
+
+        // Get photoUrl from update for voice file matching
+        const photoUrl = update.photoUrl;
+
+        // If not found, check if this is a voice file update
+        if (!pendingJob) {
+          for (const [id, job] of Object.entries(
+            pendingWebSocketMediaJobs.current,
+          )) {
+            const voiceFileObjectKey = (job as any)?.voiceFileObjectKey;
+            if (voiceFileObjectKey === objectKey) {
+              pendingJob = job;
+              matchedClientMediaJobId = id;
+              isVoiceFileUpdate = true;
+              Logger.log(
+                "[Channel/WebSocket] Matched voice file update:",
+                objectKey,
+                "for job:",
+                id,
+              );
+              break;
+            }
+          }
+        }
+
+        // Also check if this objectKey matches any voice file in existing messages
+        // (in case the voice file update comes after the image update and job was cleaned up)
+        if (!pendingJob && photoUrl) {
+          try {
+            Logger.log(
+              "[Channel/WebSocket] Checking existing messages for voice file with object_key:",
+              objectKey,
+            );
+            // Try to find a message with this voice file object_key
+            const recentMessages = await channel.getMessagesByTimestamp(
+              Date.now(),
+              { prevResultSize: 50, nextResultSize: 0 },
+            );
+            for (const msg of recentMessages) {
+              if (!msg.isUserMessage()) continue;
+              const msgData = jsonParseWithFallback(
+                (msg as SendbirdUserMessage).data,
+                {},
+              ) as Record<string, unknown>;
+              const voiceFile = msgData.voiceFile as any;
+              if (
+                voiceFile &&
+                typeof voiceFile === "object" &&
+                voiceFile.object_key === objectKey &&
+                !voiceFile.url
+              ) {
+                Logger.log(
+                  "[Channel/WebSocket] Found message with matching voice file object_key, updating URL:",
+                  photoUrl,
+                );
+                // Found a message with this voice file that doesn't have a URL yet
+                const updatedData = {
+                  ...msgData,
+                  voiceFile: {
+                    ...voiceFile,
+                    url: photoUrl,
+                    object_key: objectKey,
+                    durationMillis: voiceFile.durationMillis,
+                    uri: voiceFile.uri, // Preserve original URI
+                  },
+                };
+                await channel.updateUserMessage(msg.messageId, {
+                  data: JSON.stringify(updatedData),
+                });
+                Logger.log(
+                  "[Channel/WebSocket] Successfully updated voice file URL in existing message:",
+                  updatedData.voiceFile,
+                );
+                // Clean up this update from store
+                setMediaJobUpdates((prev) => {
+                  const next = { ...prev };
+                  delete next[objectKey];
+                  return next;
+                });
+                continue; // Skip to next entry in outer loop
+              }
+            }
+            Logger.log(
+              "[Channel/WebSocket] No message found with matching voice file object_key:",
+              objectKey,
+            );
+          } catch (error) {
+            Logger.error(
+              "[Channel/WebSocket] Error checking existing messages for voice file:",
+              error,
+            );
           }
         }
 
@@ -1067,11 +1349,60 @@ export default function Index() {
           uploadResponse,
           messageText,
         } = pendingJob;
-        const photoUrl = update.photoUrl;
         const thumbnailUrl = update.thumbnailUrl;
         const bucketId = update.bucketId;
         const thumbnailKey = update.thumbnailKey;
         const thumbnailBucketId = update.thumbnailBucketId;
+
+        // Handle voice file update separately (if this is a voice file WebSocket update)
+        if (isVoiceFileUpdate && photoUrl) {
+          try {
+            // Use currentMessageData from pending job, or read from message if needed
+            // Since we already have currentMessageData from when the job was created,
+            // we can use it directly and just update the voice file URL
+            const baseData = currentMessageData ?? {};
+            const updatedData = {
+              ...baseData,
+              voiceFile: {
+                ...((baseData.voiceFile as any) || {}),
+                url: photoUrl,
+                object_key: objectKey,
+                // Preserve existing voice file data
+                uri: (baseData.voiceFile as any)?.uri,
+                durationMillis: (baseData.voiceFile as any)?.durationMillis,
+              },
+            };
+
+            await channel.updateUserMessage(messageId, {
+              data: JSON.stringify(updatedData),
+            });
+
+            Logger.log(
+              "[Channel/WebSocket] Updated voice file URL in message:",
+              photoUrl,
+            );
+
+            // Clean up this specific voice file update from store
+            setMediaJobUpdates((prev) => {
+              const next = { ...prev };
+              delete next[objectKey];
+              return next;
+            });
+          } catch (error) {
+            Logger.error(
+              "[Channel/WebSocket] Failed to update voice file URL",
+              error,
+            );
+            // Clean up on error
+            setMediaJobUpdates((prev) => {
+              const next = { ...prev };
+              delete next[objectKey];
+              return next;
+            });
+          }
+          continue; // Skip image processing for voice file updates
+        }
+
         // Image job: receive image URLs from WebSocket and assign to message
         if (jobKind === "image_s3" || jobKind === "pin_upload") {
           // Update objectKey in pendingJob if available (for future matching)
@@ -1111,6 +1442,11 @@ export default function Index() {
           if (currentMessageData?.galleryId)
             imageS3Data.galleryId = currentMessageData.galleryId as string;
           imageS3Data.url_created_at = new Date().toISOString(); // Track when URL was created (expires after 7 days)
+
+          // Keep existing voice file data (voice file updates are handled separately above)
+          if (currentMessageData?.voiceFile) {
+            imageS3Data.voiceFile = currentMessageData.voiceFile;
+          }
 
           // Check if this is a task message (has task data) - preserve customType for tasks
           const isTaskMessage = !!currentMessageData?.task;
@@ -1154,6 +1490,7 @@ export default function Index() {
                 const originalMessageInfo: Record<string, unknown> = {
                   message: messageText,
                   timestamp: Date.now(),
+                  channelUrl,
                   // Include image URLs so TaskSuggestion can display the image
                   thumbnail_url: thumbnailUrl,
                   photo_url: photoUrl,
@@ -1161,6 +1498,18 @@ export default function Index() {
                 // Include pin data if present (for camera photos with pins)
                 if (currentMessageData?.pin) {
                   originalMessageInfo.pin = currentMessageData.pin;
+                }
+                // Include voice file data if present (for camera photos with voice captions)
+                const {
+                  voiceFileUri: currentVoiceFileUri,
+                  voiceDurationMillis: currentVoiceDurationMillis,
+                } = extractTaskSuggestionVoiceMetadata(currentMessageData);
+                if (currentVoiceFileUri) {
+                  originalMessageInfo.voiceFileUri = currentVoiceFileUri;
+                }
+                if (typeof currentVoiceDurationMillis === "number") {
+                  originalMessageInfo.voiceDurationMillis =
+                    currentVoiceDurationMillis;
                 }
                 setTemp((prev) => ({
                   ...prev,
@@ -1556,10 +1905,101 @@ export default function Index() {
     return date.toISOString().split("T")[0];
   };
 
+  const extractTaskSuggestionVoiceMetadata = (
+    messageData?: Record<string, unknown>,
+  ): {
+    voiceFileUri?: string;
+    voiceDurationMillis?: number;
+  } => {
+    if (!messageData) {
+      return {};
+    }
+
+    let voiceFileUri: string | undefined;
+    let voiceDurationMillis: number | undefined;
+
+    if (typeof messageData.voiceFileUri === "string") {
+      voiceFileUri = messageData.voiceFileUri;
+    }
+    if (typeof messageData.voiceDurationMillis === "number") {
+      voiceDurationMillis = messageData.voiceDurationMillis;
+    }
+
+    if (messageData.voiceFile && typeof messageData.voiceFile === "object") {
+      const voiceFile = messageData.voiceFile as Record<string, unknown>;
+      if (!voiceFileUri) {
+        if (typeof voiceFile.url === "string" && voiceFile.url.length > 0) {
+          voiceFileUri = voiceFile.url;
+        } else if (
+          typeof voiceFile.uri === "string" &&
+          voiceFile.uri.length > 0
+        ) {
+          voiceFileUri = voiceFile.uri;
+        }
+      }
+      if (
+        voiceDurationMillis === undefined &&
+        typeof voiceFile.durationMillis === "number"
+      ) {
+        voiceDurationMillis = voiceFile.durationMillis;
+      }
+    }
+
+    return {
+      voiceFileUri,
+      voiceDurationMillis,
+    };
+  };
+
+  const queueTaskSuggestionFromImage = (
+    messageText?: string,
+    photoUrl?: string,
+    thumbnailUrl?: string,
+    pinData?: unknown,
+    voiceFileUri?: string,
+    voiceDurationMillis?: number,
+  ): void => {
+    const defaultPhotoLabel = tChat("labels.sentAPhoto") || "Sent a photo";
+    const isDefaultMessage =
+      !messageText ||
+      messageText.trim() === "" ||
+      messageText === `📷 ${defaultPhotoLabel}` ||
+      messageText === "📷 Sent a photo" ||
+      messageText.includes("Sent a photo");
+
+    if (isDefaultMessage) {
+      return;
+    }
+
+    const originalMessageInfo: Record<string, unknown> = {
+      message: messageText,
+      timestamp: Date.now(),
+      channelUrl,
+      thumbnail_url: thumbnailUrl,
+      photo_url: photoUrl,
+    };
+
+    if (pinData) {
+      originalMessageInfo.pin = pinData;
+    }
+    if (voiceFileUri) {
+      originalMessageInfo.voiceFileUri = voiceFileUri;
+    }
+    if (typeof voiceDurationMillis === "number") {
+      originalMessageInfo.voiceDurationMillis = voiceDurationMillis;
+    }
+
+    setTemp((prev) => ({
+      ...prev,
+      pendingTaskSuggestion: originalMessageInfo,
+    }));
+  };
+
   // Helper function to upload image to S3 (for images without pins)
   const uploadImageToS3 = async (
     imageUri: string,
     messageText?: string,
+    galleryId?: string,
   ): Promise<{ object_key?: string; url?: string }> => {
     if (!project) {
       return {};
@@ -1569,16 +2009,20 @@ export default function Index() {
       setIsUploadingImage(true);
       const uriWithoutQuery = imageUri.split("?")[0];
       const photoExtensions = uriWithoutQuery?.split(".").at(-1) || "jpg";
-      // Add random suffix to prevent collision when multiple photos are uploaded within the same millisecond
       const fileKey = `${new Date().getTime()}_${Math.random().toString(16).slice(2)}.${photoExtensions}`;
+
+      const metaData: S3UploadMetadata = {
+        message: messageText || "",
+        createdby: user?.user_uuid || "",
+      };
+      if (galleryId) {
+        metaData.galleryId = galleryId;
+      }
 
       const s3Response = await uploadFileToS3({
         content: imageUri,
         fileName: fileKey,
-        metaData: {
-          message: messageText || "",
-          createdby: user?.user_uuid || "",
-        },
+        metaData,
         resourceType: "image",
         project: project.jiraProjectId,
       });
@@ -1590,8 +2034,10 @@ export default function Index() {
 
       return result;
     } catch (error) {
-      console.error("Failed to upload image to S3:", error);
-      // Return empty object to continue with message send even if S3 upload fails
+      Logger.error(
+        "[Channel/uploadImageToS3] Failed to upload image to S3",
+        error,
+      );
       return {};
     } finally {
       setIsUploadingImage(false);
@@ -1614,7 +2060,19 @@ export default function Index() {
       if (typeof clientMediaJobId !== "string" || clientMediaJobId.length === 0)
         return;
 
-      if (processedClientMediaJobs.current[clientMediaJobId]) return;
+      if (processedClientMediaJobs.current[clientMediaJobId]) {
+        const objectKey = parsed.object_key as string | undefined;
+        if (objectKey && !pendingWebSocketMediaJobs.current[clientMediaJobId]) {
+          pendingWebSocketMediaJobs.current[clientMediaJobId] = {
+            messageId: message.messageId,
+            jobKind: "image_s3",
+            uploadResponse: { object_key: objectKey },
+            currentMessageData: parsed,
+            objectKey,
+          };
+        }
+        return;
+      }
       const inMemoryJob = pendingClientMediaJobs.current[clientMediaJobId];
       const persistedJob = getChannelMediaJob(clientMediaJobId);
       const nowMs = Date.now();
@@ -1624,6 +2082,7 @@ export default function Index() {
             kind: "video_uuid";
             file: LocalFileLike;
             projectId?: number;
+            galleryId?: string;
           }
         | {
             kind: "sitewalk_uuid";
@@ -1634,6 +2093,7 @@ export default function Index() {
             kind: "image_s3";
             imageUri: string;
             messageText?: string;
+            galleryId?: string;
           }
         | {
             kind: "pin_upload";
@@ -1653,6 +2113,7 @@ export default function Index() {
             kind: "video_uuid",
             file: persistedJob.payload.file,
             projectId: persistedJob.payload.projectId,
+            galleryId: persistedJob.payload.galleryId,
           };
         } else if (persistedJob.kind === "sitewalk_uuid") {
           job = {
@@ -1665,6 +2126,7 @@ export default function Index() {
             kind: "image_s3",
             imageUri: persistedJob.payload.imageUri,
             messageText: persistedJob.payload.messageText,
+            galleryId: persistedJob.payload.galleryId,
           };
         } else if (persistedJob.kind === "pin_upload") {
           job = {
@@ -1696,13 +2158,19 @@ export default function Index() {
             job.projectId,
           );
 
-          // Merge object_key + videoUUID into message data so we can restore mapping after remount
-          const mergedDataString = mergeMessageData(message.data, {
+          const videoMergeData: Record<string, unknown> = {
             object_key: uploadResponse.object_key,
             s3ObjectKey: uploadResponse.object_key,
             videoUUID: uploadResponse.video_uuid,
             video_uuid: uploadResponse.video_uuid,
-          });
+          };
+          if (job.galleryId) {
+            videoMergeData.galleryId = job.galleryId;
+          }
+          const mergedDataString = mergeMessageData(
+            message.data,
+            videoMergeData,
+          );
 
           await channel.updateUserMessage(message.messageId, {
             // Keep the same customType so UI still shows as processing
@@ -1820,9 +2288,72 @@ export default function Index() {
       }
       if (job.kind === "image_s3") {
         try {
+          const isCloudflareSinglePhoto =
+            parsed.storageProvider === "cloudflare";
+
+          if (isCloudflareSinglePhoto) {
+            if (!project) {
+              throw new Error("Project is required for Cloudflare upload");
+            }
+
+            const uriWithoutQuery = job.imageUri.split("?")[0];
+            const photoExtensions = uriWithoutQuery?.split(".").at(-1) || "jpg";
+            const fileKey = `${new Date().getTime()}_${Math.random().toString(16).slice(2)}.${photoExtensions}`;
+
+            const cloudflareResponse = await uploadImageToCloudflare({
+              content: job.imageUri,
+              fileName: fileKey,
+              metaData: {
+                message: job.messageText || "",
+                createdby: user?.user_uuid || "",
+                ...(job.galleryId ? { galleryId: job.galleryId } : {}),
+              },
+              resourceType: "image",
+              project: project.jiraProjectId,
+            });
+
+            const { photoUrl, thumbnailUrl } = buildRequiredCloudflareImageUrls(
+              cloudflareResponse.cf_image_id,
+            );
+
+            const currentData = jsonParseWithFallback(
+              message.data,
+              {},
+            ) as Record<string, unknown>;
+            const updatedData: Record<string, unknown> = {
+              ...currentData,
+              cf_image_id: cloudflareResponse.cf_image_id,
+              photo_url: photoUrl,
+              thumbnail_url: thumbnailUrl,
+              storageProvider: "cloudflare",
+              mediaSchemaVersion: 2,
+              url_created_at: new Date().toISOString(),
+            };
+
+            await channel.updateUserMessage(message.messageId, {
+              customType: "image_uploaded",
+              data: JSON.stringify(updatedData),
+            });
+
+            const {
+              voiceFileUri: suggestionVoiceFileUri,
+              voiceDurationMillis: suggestionVoiceDurationMillis,
+            } = extractTaskSuggestionVoiceMetadata(currentData);
+            queueTaskSuggestionFromImage(
+              message.message,
+              photoUrl,
+              thumbnailUrl,
+              undefined,
+              suggestionVoiceFileUri,
+              suggestionVoiceDurationMillis,
+            );
+            return;
+          }
+
           const imageS3Data = await uploadImageToS3(
             job.imageUri,
             job.messageText,
+            job.galleryId,
           );
 
           if (Object.keys(imageS3Data).length > 0) {
@@ -1866,7 +2397,7 @@ export default function Index() {
           }
         } catch (error) {
           Logger.error(
-            "[Channel/processClientMediaJobIfNeeded] Failed to upload image to S3",
+            "[Channel/processClientMediaJobIfNeeded] Failed to upload image",
             error,
           );
           await channel.updateUserMessage(message.messageId, {
@@ -1893,11 +2424,77 @@ export default function Index() {
             });
           }
 
-          // Upload image to S3 with pinId
+          const updatedPin = {
+            ...job.pin,
+            id: pinResponse?.pin?.insertId,
+          };
+
+          const isCloudflareSinglePhoto =
+            parsed.storageProvider === "cloudflare";
+
+          // Upload image to storage with pinId
           const photoExtensions = job.imageUri.split(".").at(-1) || "jpg";
           // Add random suffix to prevent collision when multiple photos are uploaded within the same millisecond
           const fileKey = `${new Date().getTime()}_${Math.random().toString(16).slice(2)}.${photoExtensions}`;
           const pinId = pinResponse?.pin?.insertId?.toString();
+
+          if (isCloudflareSinglePhoto) {
+            if (!project) {
+              throw new Error(
+                "Project is required for Cloudflare pin image upload",
+              );
+            }
+
+            const cloudflareResponse = await uploadImageToCloudflare({
+              content: job.imageUri,
+              pinId,
+              fileName: fileKey,
+              metaData: {
+                message: job.messageText || "",
+                createdby: user?.user_uuid || "",
+              },
+              resourceType: "pinImage",
+              project: project.jiraProjectId,
+            });
+
+            const { photoUrl, thumbnailUrl } = buildRequiredCloudflareImageUrls(
+              cloudflareResponse.cf_image_id,
+            );
+
+            const currentData = jsonParseWithFallback(
+              message.data,
+              {},
+            ) as Record<string, unknown>;
+            const updatedData: Record<string, unknown> = {
+              ...currentData,
+              pin: updatedPin,
+              cf_image_id: cloudflareResponse.cf_image_id,
+              photo_url: photoUrl,
+              thumbnail_url: thumbnailUrl,
+              storageProvider: "cloudflare",
+              mediaSchemaVersion: 2,
+              url_created_at: new Date().toISOString(),
+            };
+
+            await channel.updateUserMessage(message.messageId, {
+              customType: "image_uploaded",
+              data: JSON.stringify(updatedData),
+            });
+
+            const {
+              voiceFileUri: suggestionVoiceFileUri,
+              voiceDurationMillis: suggestionVoiceDurationMillis,
+            } = extractTaskSuggestionVoiceMetadata(currentData);
+            queueTaskSuggestionFromImage(
+              message.message,
+              photoUrl,
+              thumbnailUrl,
+              updatedPin,
+              suggestionVoiceFileUri,
+              suggestionVoiceDurationMillis,
+            );
+            return;
+          }
 
           const s3Data = await uploadFileToS3({
             content: job.imageUri,
@@ -1912,12 +2509,6 @@ export default function Index() {
           });
 
           if (s3Data.object_key) {
-            // Prepare updated pin data
-            const updatedPin = {
-              ...job.pin,
-              id: pinResponse?.pin?.insertId,
-            };
-
             // Merge object_key and pin data into message data
             const mergedDataString = mergeMessageData(message.data, {
               object_key: s3Data.object_key,
@@ -2237,6 +2828,14 @@ export default function Index() {
             if (originalMessageInfo?.pin) {
               taskSuggestionData.pin = originalMessageInfo.pin;
             }
+            if (originalMessageInfo?.voiceFileUri) {
+              taskSuggestionData.voiceFileUri =
+                originalMessageInfo.voiceFileUri;
+            }
+            if (originalMessageInfo?.voiceDurationMillis) {
+              taskSuggestionData.voiceDurationMillis =
+                originalMessageInfo.voiceDurationMillis;
+            }
 
             await channel.updateUserMessage(originalMessage.messageId, {
               message: originalMessage.message,
@@ -2260,6 +2859,13 @@ export default function Index() {
             }
             if (originalMessageInfo?.pin) {
               fallbackData.pin = originalMessageInfo.pin;
+            }
+            if (originalMessageInfo?.voiceFileUri) {
+              fallbackData.voiceFileUri = originalMessageInfo.voiceFileUri;
+            }
+            if (originalMessageInfo?.voiceDurationMillis) {
+              fallbackData.voiceDurationMillis =
+                originalMessageInfo.voiceDurationMillis;
             }
 
             channel.sendUserMessage({
@@ -2285,6 +2891,13 @@ export default function Index() {
           }
           if (originalMessageInfo?.pin) {
             errorFallbackData.pin = originalMessageInfo.pin;
+          }
+          if (originalMessageInfo?.voiceFileUri) {
+            errorFallbackData.voiceFileUri = originalMessageInfo.voiceFileUri;
+          }
+          if (originalMessageInfo?.voiceDurationMillis) {
+            errorFallbackData.voiceDurationMillis =
+              originalMessageInfo.voiceDurationMillis;
           }
 
           channel.sendUserMessage({
@@ -2436,7 +3049,7 @@ export default function Index() {
                 }
               : response.id; // Fallback to just task ID if response doesn't have fields
 
-          // Update UserMessage with updated task data and preserve originalMessageInfo, image URLs, isEdited, and pin if exists
+          // Update UserMessage with updated task data and preserve originalMessageInfo, image URLs, isEdited, pin, and voice file if exists
           await channel.updateUserMessage(messageId, {
             message: updatedMessage,
             data: JSON.stringify({
@@ -2455,6 +3068,20 @@ export default function Index() {
               ...(currentData.pin && {
                 pin: currentData.pin,
               }),
+              // Preserve voice file data for camera photos with voice captions
+              // Prioritize voiceFile from currentData, fallback to originalMessageInfo
+              ...(currentData.voiceFile
+                ? { voiceFile: currentData.voiceFile }
+                : currentData.originalMessageInfo?.voiceFileUri
+                  ? {
+                      voiceFile: {
+                        url: currentData.originalMessageInfo.voiceFileUri,
+                        uri: currentData.originalMessageInfo.voiceFileUri,
+                        durationMillis:
+                          currentData.originalMessageInfo.voiceDurationMillis,
+                      },
+                    }
+                  : {}),
               ...(currentData.isEdited && {
                 isEdited: currentData.isEdited,
               }),
@@ -2492,6 +3119,8 @@ export default function Index() {
     photoPin?: Pin,
     photoMessage?: string,
     galleryId?: string,
+    voiceFileUri?: string,
+    voiceDurationMillis?: number,
   ) => {
     if (!photoToUpload?.uri || !channel) {
       Logger.log(
@@ -2545,6 +3174,7 @@ export default function Index() {
           kind: "image_s3",
           imageUri: photoToUpload.uri,
           messageText: photoMessage,
+          galleryId,
         };
         saveChannelMediaJob({
           id: clientMediaJobId,
@@ -2553,7 +3183,11 @@ export default function Index() {
           createdAt: Date.now(),
           attempts: 0,
           status: "pending",
-          payload: { imageUri: photoToUpload.uri, messageText: photoMessage },
+          payload: {
+            imageUri: photoToUpload.uri,
+            messageText: photoMessage,
+            galleryId,
+          },
         });
         messageData.clientMediaJobId = clientMediaJobId;
         customType = "client_media_processing_image";
@@ -2562,6 +3196,84 @@ export default function Index() {
       // Store message content in editedMessageContent for edit feature
       if (photoMessage && photoMessage !== photoName) {
         messageData.editedMessageContent = photoMessage;
+      }
+      messageData.storageProvider = "cloudflare";
+      messageData.mediaSchemaVersion = 2;
+
+      // Send voice file as Sendbird file message to get Sendbird URL (like AudioMessageRenderer)
+      // This ensures we have a permanent URL that works across devices
+      if (voiceFileUri && voiceDurationMillis !== undefined && channel) {
+        try {
+          const uriWithoutQuery = voiceFileUri.split("?")[0];
+          const audioExtension = uriWithoutQuery?.split(".").at(-1) || "m4a";
+
+          // Send voice file as Sendbird file message to get the URL
+          // Use Promise pattern to wait for the message to be sent
+          const sentVoiceMessage = await new Promise<SendbirdFileMessage>(
+            (resolve, reject) => {
+              channel
+                .sendFileMessage({
+                  file: {
+                    uri: voiceFileUri,
+                    type: `audio/${audioExtension === "m4a" ? "mp4" : audioExtension}`,
+                    name: `voice_${Date.now()}.${audioExtension}`,
+                  } as any,
+                  customType: "temp_voice_for_url", // Special customType to hide this temporary message
+                  data: JSON.stringify({
+                    transcript: "", // Will be filled later if needed
+                  }),
+                })
+                .onSucceeded((sentMessage) => {
+                  if (sentMessage.isFileMessage()) {
+                    resolve(sentMessage as SendbirdFileMessage);
+                  } else {
+                    reject(new Error("Sent message is not a file message"));
+                  }
+                })
+                .onFailed((error) => {
+                  reject(error);
+                });
+            },
+          );
+
+          const sendbirdUrl = sentVoiceMessage.url;
+          Logger.log(
+            "[Channel/uploadSinglePhoto] Voice file sent to Sendbird, URL:",
+            sendbirdUrl,
+          );
+
+          // Store Sendbird URL in photo message data
+          messageData.voiceFile = {
+            url: sendbirdUrl, // Use Sendbird URL (permanent, works across devices)
+            uri: voiceFileUri, // Keep local URI as fallback
+            durationMillis: voiceDurationMillis,
+          };
+
+          // Delete the voice file message immediately - we only needed it to get the URL
+          // The voice will be played from the photo message, not as a separate message
+          try {
+            await channel.deleteMessage(sentVoiceMessage);
+            Logger.log(
+              "[Channel/uploadSinglePhoto] Deleted redundant voice file message",
+            );
+          } catch (deleteError) {
+            Logger.error(
+              "[Channel/uploadSinglePhoto] Failed to delete voice file message (non-critical):",
+              deleteError,
+            );
+            // Non-critical error - continue with photo upload even if deletion fails
+          }
+        } catch (error) {
+          Logger.error(
+            "[Channel/uploadSinglePhoto] Failed to send voice file to Sendbird",
+            error,
+          );
+          // Fallback: store local URI (will only work on same device)
+          messageData.voiceFile = {
+            uri: voiceFileUri,
+            durationMillis: voiceDurationMillis,
+          };
+        }
       }
 
       // Add file data to message data
@@ -2604,16 +3316,183 @@ export default function Index() {
     }
   };
 
-  // Handle photo upload when photo state changes (single photo flow)
+  const uploadSingleVideo = async (
+    videoItem: SelectedMediaItem,
+    videoMessage?: string,
+    galleryId?: string,
+  ) => {
+    if (!videoItem?.uri || !channel) {
+      Logger.log(
+        "[Channel/uploadSingleVideo] Skipped: missing video URI or channel",
+      );
+      return;
+    }
+
+    try {
+      const videoLabel = tChat("labels.sentAVideo") || "Sent a video";
+      const videoName = `🎬 ${videoLabel}`;
+
+      const projectId = project?.jiraProjectId
+        ? parseInt(project.jiraProjectId, 10)
+        : undefined;
+
+      const clientMediaJobId = createClientMediaJobId();
+      const file: LocalFileLike = {
+        uri: videoItem.uri,
+        name: videoMessage || videoName,
+        type: "video/mp4",
+        size: undefined,
+      };
+
+      pendingClientMediaJobs.current[clientMediaJobId] = {
+        kind: "video_uuid",
+        file,
+        projectId,
+        galleryId,
+      };
+      saveChannelMediaJob({
+        id: clientMediaJobId,
+        channelUrl,
+        kind: "video_uuid",
+        createdAt: Date.now(),
+        attempts: 0,
+        status: "pending",
+        payload: { file, projectId, galleryId },
+      });
+
+      const messageData: Record<string, unknown> = {
+        clientMediaJobId,
+        file: {
+          uri: videoItem.uri,
+          name: videoMessage || videoName,
+          type: "video/mp4",
+          size: undefined,
+        },
+      };
+      if (galleryId) {
+        messageData.galleryId = galleryId;
+      }
+      if (videoMessage && videoMessage !== videoName) {
+        messageData.editedMessageContent = videoMessage;
+      }
+
+      await channel.sendUserMessage({
+        message: videoMessage || videoName,
+        customType: "client_media_processing_video",
+        data: JSON.stringify(messageData),
+        translationTargetLanguages: getSelectedLanguageCode(
+          messageLanguage,
+          secondLanguage,
+        ),
+      });
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : "";
+      const isNetworkError =
+        errorMessage.toLowerCase().includes("network") ||
+        errorMessage.toLowerCase().includes("connection") ||
+        errorMessage.toLowerCase().includes("timeout");
+
+      if (isNetworkError) {
+        showToast(
+          t("channel.networkErrorSendingMessage") ||
+            t("channel.videoUploadFailed"),
+          3000,
+          "error",
+        );
+      } else {
+        showToast(
+          t("channel.videoUploadFailed") || t("channel.imageUploadFailed"),
+          3000,
+          "error",
+        );
+      }
+      throw error;
+    }
+  };
+
+  const uploadGalleryPhotos = async (
+    photos: CameraCapturedPicture[],
+    galleryId: string,
+  ) => {
+    if (!channel || photos.length === 0) return;
+
+    let failedCount = 0;
+    const totalCount = photos.length;
+    const CONCURRENT_GALLERY_UPLOADS = 3;
+    let nextIndex = 0;
+
+    const uploadWorker = async (): Promise<void> => {
+      while (true) {
+        const currentIndex = nextIndex;
+        nextIndex += 1;
+
+        if (currentIndex >= totalCount) {
+          return;
+        }
+
+        const photo = photos[currentIndex];
+        if (!photo) {
+          continue;
+        }
+
+        try {
+          await uploadSinglePhoto(photo, undefined, undefined, galleryId);
+        } catch (error) {
+          failedCount += 1;
+          Logger.error(
+            `[Channel/uploadGalleryPhotos] Cloudflare gallery upload failed at index ${currentIndex}`,
+            error instanceof Error ? error : new Error(String(error)),
+          );
+        }
+      }
+    };
+
+    const workerCount = Math.min(CONCURRENT_GALLERY_UPLOADS, totalCount);
+    await Promise.all(
+      Array.from({ length: workerCount }, () => uploadWorker()),
+    );
+
+    if (failedCount > 0) {
+      const partialFailureMessage =
+        t("channel.galleryImagePartialUploadFailed", {
+          failed: failedCount,
+          total: totalCount,
+        }) || `${failedCount}/${totalCount} gallery photos failed to upload.`;
+      showToast(partialFailureMessage, 3000, "error");
+    }
+
+    if (failedCount === totalCount) {
+      throw new Error("All gallery photo uploads failed");
+    }
+
+    if (failedCount > 0) {
+      throw new Error(`Gallery upload: ${failedCount}/${totalCount} failed`);
+    }
+  };
+
+  // Handle photo/video upload when photo state changes (single item flow)
   useEffect(() => {
     const handlePhoto = async () => {
       if (photo && photo.uri && channel) {
         try {
-          await uploadSinglePhoto(photo, pin, messagePhoto);
+          if (photo.mediaType === "video") {
+            await uploadSingleVideo(photo, messagePhoto);
+          } else {
+            await uploadSinglePhoto(
+              photo,
+              pin,
+              messagePhoto,
+              undefined,
+              voiceFileUri,
+              voiceDurationMillis,
+            );
+          }
         } finally {
           setPhoto(undefined);
           setMessagePhoto(undefined);
           setPin(undefined);
+          setVoiceFileUri(undefined);
+          setVoiceDurationMillis(undefined);
         }
       }
     };
@@ -2624,6 +3503,8 @@ export default function Index() {
     pin,
     project,
     messagePhoto,
+    voiceFileUri,
+    voiceDurationMillis,
     user,
     tChat,
     t,
@@ -2635,10 +3516,30 @@ export default function Index() {
   // Trigger task suggestion after message is sent
   useEffect(() => {
     if (temp.pendingTaskSuggestion && channel) {
-      const { message } = temp.pendingTaskSuggestion;
+      const pendingTaskSuggestion = temp.pendingTaskSuggestion;
+      const pendingTaskSuggestionChannelUrl =
+        typeof pendingTaskSuggestion?.channelUrl === "string"
+          ? pendingTaskSuggestion.channelUrl
+          : null;
+
+      // `pendingTaskSuggestion` is stored globally (and persisted), so only
+      // resolve it in the channel where it originated.
+      if (!pendingTaskSuggestionChannelUrl) {
+        setTemp((prev) => ({
+          ...prev,
+          pendingTaskSuggestion: undefined,
+        }));
+        return;
+      }
+
+      if (pendingTaskSuggestionChannelUrl !== channelUrl) {
+        return;
+      }
+
+      const { message } = pendingTaskSuggestion;
 
       const timer = setTimeout(() => {
-        getTaskSuggestion(message, temp.pendingTaskSuggestion);
+        getTaskSuggestion(message, pendingTaskSuggestion);
         setTemp((prev) => ({
           ...prev,
           pendingTaskSuggestion: undefined,
@@ -2647,14 +3548,14 @@ export default function Index() {
 
       return () => clearTimeout(timer);
     }
-  }, [temp.pendingTaskSuggestion, channel]);
+  }, [temp.pendingTaskSuggestion, channel, channelUrl]);
 
   // Track if we've already attempted to refetch for this channel URL to prevent infinite loops
   const lastRefetchedChannelRef = useRef<string | null>(null);
 
   // Update selected project when channel URL changes or projects data updates
   useEffect(() => {
-    if (!channelUrl || !projectsData) return;
+    if (!isChannelScreenFocused || !channelUrl || !projectsData) return;
 
     const allProjects = projectsData.projects || [];
 
@@ -2693,7 +3594,14 @@ export default function Index() {
       // Reset refetch tracking when we successfully find the project
       lastRefetchedChannelRef.current = null;
     }
-  }, [channelUrl, projectsData, project?.id, refetchProjects, setProject]);
+  }, [
+    channelUrl,
+    isChannelScreenFocused,
+    projectsData,
+    project?.id,
+    refetchProjects,
+    setProject,
+  ]);
 
   // Handle Android hardware back button
   useEffect(() => {
@@ -2721,7 +3629,6 @@ export default function Index() {
   const renderMessageData = (message: any) => {
     if (message.data) {
       const data = JSON.parse(message.data);
-
       // Check for task FIRST - task messages should render TaskInChat even if they have a pin
       if (data.task) {
         // Handle task messages with images that need S3 URL updates
@@ -2946,6 +3853,15 @@ export default function Index() {
               void processClientMediaJobIfNeeded(
                 message as SendbirdUserMessage,
               );
+            }
+
+            // Hide temporary voice messages used only to get Sendbird URL
+            // These are deleted immediately after getting the URL
+            if (
+              message.isFileMessage() &&
+              message.customType === "temp_voice_for_url"
+            ) {
+              return null; // Don't render temporary voice messages
             }
 
             // Handle voice messages (from Sendbird recorder) and audio files
@@ -3194,69 +4110,75 @@ export default function Index() {
 
               // Get galleryId from message data
               const msgGalleryId = data.galleryId as string | undefined;
+              const currentItem: GalleryMediaItem = {
+                url: fileUri,
+                isVideo: isVideo,
+              };
 
-              // Track processing images by galleryId
-              let processingGalleryUrls: string[] = [];
+              let processingGalleryItems: GalleryMediaItem[] = [];
               if (msgGalleryId) {
-                // Get or create the gallery array for this galleryId
-                processingGalleryUrls =
+                processingGalleryItems =
                   processingGalleryRef.current.get(msgGalleryId) || [];
 
                 if (shouldShowLoading) {
-                  // Add this image to the processing gallery if not already there
-                  if (!processingGalleryUrls.includes(fileUri)) {
-                    processingGalleryUrls = [...processingGalleryUrls, fileUri];
+                  if (!processingGalleryItems.some((i) => i.url === fileUri)) {
+                    processingGalleryItems = [
+                      ...processingGalleryItems,
+                      currentItem,
+                    ];
                     processingGalleryRef.current.set(
                       msgGalleryId,
-                      processingGalleryUrls,
+                      processingGalleryItems,
                     );
                   }
                 } else {
-                  // Remove this image from processing gallery when done
-                  processingGalleryUrls = processingGalleryUrls.filter(
-                    (url) => url !== fileUri,
+                  processingGalleryItems = processingGalleryItems.filter(
+                    (i) => i.url !== fileUri,
                   );
-                  if (processingGalleryUrls.length === 0) {
+                  if (processingGalleryItems.length === 0) {
                     processingGalleryRef.current.delete(msgGalleryId);
                   } else {
                     processingGalleryRef.current.set(
                       msgGalleryId,
-                      processingGalleryUrls,
+                      processingGalleryItems,
                     );
                   }
                 }
 
-                // Only render if this is the FIRST image in THIS gallery
-                // (skip rendering for other images in the same gallery)
-                if (processingGalleryUrls[0] !== fileUri) {
+                if (processingGalleryItems[0]?.url !== fileUri) {
                   return null;
                 }
               }
 
-              // Render thumbnail with loading overlay
+              // Gallery → render ImageGridView for all items (images + videos)
+              if (
+                msgGalleryId &&
+                processingGalleryItems.length > 0 &&
+                (isImage || isVideo) &&
+                fileUri
+              ) {
+                return (
+                  <ImageGridView
+                    mediaItems={processingGalleryItems}
+                    loading={shouldShowLoading}
+                  />
+                );
+              }
+
+              // Single item rendering
               return (
                 <>
-                  {/* Thumbnail */}
                   {isImage && fileUri ? (
-                    // If this is a gallery, render ImageGridView with all gallery URLs
-                    msgGalleryId && processingGalleryUrls.length > 0 ? (
-                      <ImageGridView
-                        imageUrls={processingGalleryUrls}
-                        loading={shouldShowLoading}
-                      />
-                    ) : (
-                      // Single image - use ProcessingImageThumbnail
-                      <ProcessingImageThumbnail
-                        fileUri={fileUri}
-                        shouldShowLoading={shouldShowLoading}
-                        isVideoProcessing={isVideoProcessing}
-                        objectKey={
-                          (data.object_key || data.s3ObjectKey) as
-                            | string
-                            | undefined
-                        }
-                      />
-                    )
+                    <ProcessingImageThumbnail
+                      fileUri={fileUri}
+                      shouldShowLoading={shouldShowLoading}
+                      isVideoProcessing={isVideoProcessing}
+                      objectKey={
+                        (data.object_key || data.s3ObjectKey) as
+                          | string
+                          | undefined
+                      }
+                    />
                   ) : isVideo && fileUri ? (
                     <View style={{ width: "100%", aspectRatio: 16 / 9 }}>
                       <VideoThumbnail
@@ -3270,7 +4192,6 @@ export default function Index() {
                         style={{ width: "100%", height: "100%" }}
                         iconSize={48}
                       />
-                      {/* Loading Overlay for Video */}
                       {shouldShowLoading && (
                         <View
                           style={{
@@ -3437,7 +4358,7 @@ export default function Index() {
                 string,
                 unknown
               >;
-              // Check and refresh URL if expired (7 days)
+              // Check and refresh URL if expired (48 hours)
               if (message.isUserMessage()) {
                 void checkAndRefreshUrl(
                   message as SendbirdUserMessage,
@@ -3451,13 +4372,12 @@ export default function Index() {
               const photoUrl = (data.photo_url || thumbnailUrl) as
                 | string
                 | undefined;
-              // Store gallery images to Map for each message
               const galleryId = data.galleryId as string | undefined;
               if (galleryId && photoUrl) {
                 const existingGallery =
                   galleryMessagesRef.current.get(galleryId) || [];
-                if (!existingGallery.includes(photoUrl)) {
-                  existingGallery.push(photoUrl);
+                if (!existingGallery.some((i) => i.url === photoUrl)) {
+                  existingGallery.push({ url: photoUrl, isVideo: false });
                   galleryMessagesRef.current.set(galleryId, existingGallery);
                 }
               }
@@ -3467,32 +4387,47 @@ export default function Index() {
 
                 const pin = data.pin as Pin | undefined;
                 const hasValidPin = pin && (pin.id || pin.keyplan_id);
-                // Get current message galleryId
                 const msgGalleryId = data.galleryId as string | undefined;
 
-                let galleryUrls: string[] = [];
+                let galleryItems: GalleryMediaItem[] = [];
                 if (msgGalleryId) {
-                  galleryUrls =
+                  galleryItems =
                     galleryMessagesRef.current.get(msgGalleryId) || [];
                 }
 
                 const handleImageTap = (tappedIndex?: number) => {
                   if (!photoUrl) return;
-                  // Check if this image belongs to a gallery
-                  if (galleryUrls.length) {
-                    setGalleryImages(galleryUrls);
+                  const urls = galleryItems.map((i) => i.url);
+                  const videoUrls = galleryItems
+                    .filter((i) => i.isVideo)
+                    .map((i) => i.url);
+                  const playbackMap: Record<string, string> = {};
+                  galleryItems.forEach((i) => {
+                    if (i.isVideo && i.playbackUrl) {
+                      playbackMap[i.url] = i.playbackUrl;
+                    }
+                  });
+                  if (urls.length) {
+                    setGalleryImages(urls);
+                    setGalleryVideoUrls(videoUrls);
+                    setGalleryPlaybackUrls(playbackMap);
                   } else {
                     setGalleryImages([]);
+                    setGalleryVideoUrls([]);
+                    setGalleryPlaybackUrls({});
                   }
-                  // Use the tapped image URL if index provided, otherwise fallback to photoUrl
-                  const tappedUrl =
-                    tappedIndex !== undefined && galleryUrls[tappedIndex]
-                      ? galleryUrls[tappedIndex]
-                      : photoUrl;
+                  const tappedItem =
+                    tappedIndex !== undefined
+                      ? galleryItems[tappedIndex]
+                      : undefined;
+                  const tappedUrl = tappedItem?.url ?? photoUrl;
+                  const tappedType = tappedItem?.isVideo
+                    ? "video/mp4"
+                    : "image/jpeg";
                   setFileMessage({
                     url: tappedUrl,
                     name: userMessage.message || "Image",
-                    type: "image/jpeg",
+                    type: tappedType,
                     sender: userMessage.sender,
                     createdAt: userMessage.createdAt,
                     messageId: userMessage.messageId,
@@ -3500,34 +4435,42 @@ export default function Index() {
                   } as any);
                 };
 
-                if (data.galleryId && galleryUrls[0] !== photoUrl) return;
+                if (data.galleryId && galleryItems[0]?.url !== photoUrl) return;
 
                 return (
-                  <View>
-                    {data.galleryId && galleryUrls[0] === photoUrl ? (
+                  <View
+                    style={{
+                      width: "100%",
+                      maxWidth: 300,
+                      borderRadius: 12,
+                      overflow: "hidden",
+                    }}
+                  >
+                    {data.galleryId && galleryItems[0]?.url === photoUrl ? (
                       <ImageGridView
-                        imageUrls={
+                        mediaItems={
                           galleryMessagesRef.current.get(
                             data.galleryId as string,
-                          ) as string[]
+                          ) || []
                         }
                         onPressImage={(index) => handleImageTap(index)}
                       />
                     ) : (
-                      <GestureDetector
-                        gesture={Gesture.Tap().onEnd(() => {
-                          runOnJS(handleImageTap)();
-                        })}
+                      <View
+                        style={{
+                          width: "100%",
+                          maxWidth: 300,
+                          borderRadius: 12,
+                          overflow: "hidden",
+                          backgroundColor: "#f0f0f0",
+                        }}
                       >
-                        <View
-                          style={{
-                            maxWidth: 300,
-                            borderRadius: 12,
-                            overflow: "hidden",
-                            backgroundColor: "#f0f0f0",
-                          }}
+                        {/* Image container with GestureDetector - only wraps the image */}
+                        <GestureDetector
+                          gesture={Gesture.Tap().onEnd(() => {
+                            runOnJS(handleImageTap)();
+                          })}
                         >
-                          {/* Image container with relative positioning for pin overlay */}
                           <View style={{ position: "relative" }}>
                             <DynamicImage
                               uri={thumbnailUrl}
@@ -3537,6 +4480,37 @@ export default function Index() {
                                   | string
                                   | undefined
                               }
+                              enableRetryWithoutObjectKey={Boolean(
+                                data.storageProvider === "cloudflare" &&
+                                  data.cf_image_id,
+                              )}
+                              onUrlRefreshed={(response) => {
+                                if (
+                                  !channel ||
+                                  !message.isUserMessage() ||
+                                  (message as SendableMessage).sender
+                                    ?.userId !== userId
+                                )
+                                  return;
+                                const updatedData: Record<string, unknown> = {
+                                  ...data,
+                                  url_created_at: new Date().toISOString(),
+                                };
+                                if (response.url)
+                                  updatedData.photo_url = response.url;
+                                if (response.thumbnail_url)
+                                  updatedData.thumbnail_url =
+                                    response.thumbnail_url;
+                                enqueueMessageUpdate(
+                                  message.messageId,
+                                  JSON.stringify(updatedData),
+                                ).catch((err: unknown) =>
+                                  Logger.error(
+                                    "[Channel] Failed to update message with refreshed URL",
+                                    err,
+                                  ),
+                                );
+                              }}
                             />
                             {/* Pin indicator - small image in bottom right corner */}
                             {hasValidPin && (
@@ -3564,20 +4538,35 @@ export default function Index() {
                               </TouchableOpacity>
                             )}
                           </View>
-                          {userMessage.message &&
-                            userMessage.message !== "📷 Sent a photo" &&
-                            userMessage.message !==
-                              (tChat("labels.sentAPhoto")
-                                ? `📷 ${tChat("labels.sentAPhoto")}`
-                                : "📷 Sent a photo") && (
-                              <View className="p-2 bg-[#C7EBFC]">
-                                <Text className="text-base text-[#000000E0]">
-                                  {userMessage.message}
-                                </Text>
-                              </View>
-                            )}
-                        </View>
-                      </GestureDetector>
+                        </GestureDetector>
+                        {/* Message text and voice player - outside GestureDetector */}
+                        {userMessage.message &&
+                          userMessage.message !== "📷 Sent a photo" &&
+                          userMessage.message !==
+                            (tChat("labels.sentAPhoto")
+                              ? `📷 ${tChat("labels.sentAPhoto")}`
+                              : "📷 Sent a photo") && (
+                            <Box className="p-0">
+                              <TranslatedTextMessage
+                                firstLanguage={messageLanguage || "en"}
+                                secondLanguage={secondLanguage || "en"}
+                                message={userMessage}
+                                messageWithTranslations={
+                                  messageWithTranslations
+                                }
+                                messageLanguage={messageLanguage}
+                                channel={channel}
+                                triggerTranslateId={messageToTranslate}
+                                onTranslateTriggered={() =>
+                                  setMessageToTranslate(null)
+                                }
+                                onTranslationStateChange={
+                                  handleTranslationStateChange
+                                }
+                              />
+                            </Box>
+                          )}
+                      </View>
                     )}
                     {/* Reactions */}
                     {channel && message && (
@@ -3597,7 +4586,6 @@ export default function Index() {
                 string,
                 unknown
               >;
-              // Check and refresh URL if expired (7 days)
               if (message.isUserMessage()) {
                 void checkAndRefreshUrl(
                   message as SendbirdUserMessage,
@@ -3614,7 +4602,6 @@ export default function Index() {
                   }
                 | undefined;
 
-              // Use photo_url for video playback (full resolution), thumbnail_url for display (same as image)
               const photoUrl = (data.photo_url ||
                 data.upload_url ||
                 data.url) as string | undefined;
@@ -3622,11 +4609,94 @@ export default function Index() {
                 | string
                 | undefined;
 
+              // Register video in gallery map
+              const videoGalleryId = data.galleryId as string | undefined;
+              const videoDisplayUrl = thumbnailUrl || photoUrl;
+              const videoPlaybackUrl = photoUrl || thumbnailUrl;
+              if (videoGalleryId && videoDisplayUrl) {
+                const existingGallery =
+                  galleryMessagesRef.current.get(videoGalleryId) || [];
+                if (!existingGallery.some((i) => i.url === videoDisplayUrl)) {
+                  existingGallery.push({
+                    url: videoDisplayUrl,
+                    isVideo: true,
+                    playbackUrl: videoPlaybackUrl,
+                  });
+                  galleryMessagesRef.current.set(
+                    videoGalleryId,
+                    existingGallery,
+                  );
+                }
+
+                // Skip rendering if not the first item in the gallery
+                const galleryItems =
+                  galleryMessagesRef.current.get(videoGalleryId) || [];
+                if (galleryItems[0]?.url !== videoDisplayUrl) {
+                  return null;
+                }
+
+                // First item renders the grid for the whole gallery
+                const userMessage = message as SendbirdUserMessage;
+                const handleGalleryTap = (tappedIndex?: number) => {
+                  const urls = galleryItems.map((i) => i.url);
+                  const videoUrls = galleryItems
+                    .filter((i) => i.isVideo)
+                    .map((i) => i.url);
+                  const playbackMap: Record<string, string> = {};
+                  galleryItems.forEach((i) => {
+                    if (i.isVideo && i.playbackUrl) {
+                      playbackMap[i.url] = i.playbackUrl;
+                    }
+                  });
+                  setGalleryImages(urls);
+                  setGalleryVideoUrls(videoUrls);
+                  setGalleryPlaybackUrls(playbackMap);
+                  const tappedItem =
+                    tappedIndex !== undefined
+                      ? galleryItems[tappedIndex]
+                      : undefined;
+                  const tappedUrl =
+                    tappedItem?.url ?? photoUrl ?? videoDisplayUrl;
+                  const tappedType = tappedItem?.isVideo
+                    ? "video/mp4"
+                    : "image/jpeg";
+                  setFileMessage({
+                    url: tappedUrl,
+                    name: userMessage.message || "Video",
+                    type: tappedType,
+                    sender: userMessage.sender,
+                    createdAt: userMessage.createdAt,
+                    messageId: userMessage.messageId,
+                    data: userMessage.data,
+                  } as any);
+                };
+
+                return (
+                  <View
+                    style={{
+                      width: "100%",
+                      maxWidth: 300,
+                      overflow: "hidden",
+                    }}
+                  >
+                    <ImageGridView
+                      mediaItems={galleryItems}
+                      onPressImage={(index) => handleGalleryTap(index)}
+                    />
+                    {channel && message && (
+                      <ReactionAddons.Message
+                        channel={channel}
+                        message={message}
+                      />
+                    )}
+                  </View>
+                );
+              }
+
               if (videoUUID || photoUrl || thumbnailUrl) {
                 const userMessage = message as SendbirdUserMessage;
 
                 const handleVideoTap = () => {
-                  // Open video in full screen view using photo_url (full resolution video)
                   if (!photoUrl && !videoUUID) return;
 
                   setFileMessage({
@@ -3782,6 +4852,19 @@ export default function Index() {
                         imageRelatedData.photo_url =
                           data.originalMessageInfo?.photo_url || null;
 
+                        // Extract voice file data to preserve
+                        // Prioritize voiceFile from data, fallback to originalMessageInfo
+                        const voiceFileData =
+                          data.voiceFile ||
+                          (data.originalMessageInfo?.voiceFileUri
+                            ? {
+                                url: data.originalMessageInfo.voiceFileUri,
+                                uri: data.originalMessageInfo.voiceFileUri,
+                                durationMillis:
+                                  data.originalMessageInfo.voiceDurationMillis,
+                              }
+                            : null);
+
                         // Check if this was originally a voice message transcription
                         const isFromVoiceMessage =
                           data.originalMessageInfo?.isVoiceTranscript;
@@ -3802,6 +4885,9 @@ export default function Index() {
                             message: message.message,
                             data: JSON.stringify({
                               ...imageRelatedData,
+                              ...(voiceFileData && {
+                                voiceFile: voiceFileData,
+                              }),
                               ...preserveIsEdited,
                               _isSystemUpdate: true,
                             }),
@@ -3817,6 +4903,9 @@ export default function Index() {
                             message: message.message,
                             data: JSON.stringify({
                               ...imageRelatedData,
+                              ...(voiceFileData && {
+                                voiceFile: voiceFileData,
+                              }),
                               ...preserveIsEdited,
                               _isSystemUpdate: true,
                             }),
@@ -3829,6 +4918,9 @@ export default function Index() {
                           await channel.updateUserMessage(message.messageId, {
                             message: message.message,
                             data: JSON.stringify({
+                              ...(voiceFileData && {
+                                voiceFile: voiceFileData,
+                              }),
                               ...preserveIsEdited,
                               _isSystemUpdate: true,
                             }),
@@ -3860,17 +4952,20 @@ export default function Index() {
 
             // Handle voice message transcription
             if (message.customType === "voiceMessageTranscription") {
-              const targetLanguage = voiceLanguage
-                ? (messageLanguage ?? "en")
-                : "en";
-              const translation =
-                messageWithTranslations?.translations?.[targetLanguage];
-
-              if (translation) {
+              // Use TranslatedTextMessage for voice message transcriptions with captions
+              if (message.isUserMessage()) {
                 return (
-                  <Box className="px-4 pb-2">
-                    <Text>{translation}</Text>
-                  </Box>
+                  <TranslatedTextMessage
+                    firstLanguage={messageLanguage || "en"}
+                    secondLanguage={secondLanguage || "en"}
+                    message={message as SendbirdUserMessage}
+                    messageWithTranslations={messageWithTranslations}
+                    messageLanguage={messageLanguage}
+                    channel={channel}
+                    triggerTranslateId={messageToTranslate}
+                    onTranslateTriggered={() => setMessageToTranslate(null)}
+                    onTranslationStateChange={handleTranslationStateChange}
+                  />
                 );
               }
             }
@@ -4029,7 +5124,7 @@ export default function Index() {
                   issueId: response.id,
                 });
 
-                // Also upload to S3 for display in chat
+                // Also upload to Cloudflare for display in chat
                 try {
                   const imageUri = temp.taskImage.uri;
                   if (imageUri && project) {
@@ -4037,7 +5132,7 @@ export default function Index() {
                     // Add random suffix to prevent collision when multiple photos are uploaded within the same millisecond
                     const fileKey = `${new Date().getTime()}_${Math.random().toString(16).slice(2)}.${photoExtensions}`;
 
-                    const s3Response = await uploadFileToS3({
+                    const cloudflareResponse = await uploadImageToCloudflare({
                       content: imageUri,
                       fileName: fileKey,
                       metaData: {
@@ -4049,23 +5144,29 @@ export default function Index() {
                       project: project.jiraProjectId,
                     });
 
-                    if (s3Response?.object_key) {
-                      messageData.object_key = s3Response.object_key;
-                      messageData.s3ObjectKey = s3Response.object_key;
-                      // Store local URI for immediate display while waiting for S3 URLs
-                      messageData.file = {
-                        uri: imageUri,
-                        name: temp.taskImage.fileName || "image.jpg",
-                        type: temp.taskImage.type || "image/jpeg",
-                      };
-                    }
+                    const { photoUrl, thumbnailUrl } =
+                      buildRequiredCloudflareImageUrls(
+                        cloudflareResponse.cf_image_id,
+                      );
+                    messageData.cf_image_id = cloudflareResponse.cf_image_id;
+                    messageData.photo_url = photoUrl;
+                    messageData.thumbnail_url = thumbnailUrl;
+                    messageData.storageProvider = "cloudflare";
+                    messageData.mediaSchemaVersion = 2;
+                    messageData.url_created_at = new Date().toISOString();
+                    // Store local URI for immediate display while waiting for rendered image
+                    messageData.file = {
+                      uri: imageUri,
+                      name: temp.taskImage.fileName || "image.jpg",
+                      type: temp.taskImage.type || "image/jpeg",
+                    };
                   }
                 } catch (error) {
                   Logger.error(
-                    "[Channel/onBeforeSendUserMessage] Failed to upload task image to S3",
+                    "[Channel/onBeforeSendUserMessage] Failed to upload task image to Cloudflare",
                     error,
                   );
-                  // Continue without S3 upload - image is still in Jira
+                  // Continue without Cloudflare upload - image is still in Jira
                 }
               }
 
@@ -4099,13 +5200,32 @@ export default function Index() {
               message: string;
               timestamp: number;
               parentMessageId?: number;
+              channelUrl?: string;
+              voiceFileUri?: string;
+              voiceDurationMillis?: number;
             } = {
               message: param.message || "",
               timestamp: Date.now(),
+              channelUrl,
             };
 
             if (param.parentMessageId) {
               originalMessageInfo.parentMessageId = param.parentMessageId;
+            }
+            const pendingMessageData = jsonParseWithFallback(
+              param.data,
+              {},
+            ) as Record<string, unknown>;
+            const {
+              voiceFileUri: pendingVoiceFileUri,
+              voiceDurationMillis: pendingVoiceDurationMillis,
+            } = extractTaskSuggestionVoiceMetadata(pendingMessageData);
+            if (pendingVoiceFileUri) {
+              originalMessageInfo.voiceFileUri = pendingVoiceFileUri;
+            }
+            if (typeof pendingVoiceDurationMillis === "number") {
+              originalMessageInfo.voiceDurationMillis =
+                pendingVoiceDurationMillis;
             }
 
             setTemp((prev) => ({
@@ -4294,7 +5414,7 @@ export default function Index() {
                 })()
               : false;
 
-            // If image without pin, upload to S3 before sending
+            // If image without pin, upload in background and mark Cloudflare storage
             if (isImage && param.file && !isSitewalk && !hasPinData) {
               const clientMediaJobId = createClientMediaJobId();
               const imageUri = (param.file as any).uri || "";
@@ -4314,7 +5434,11 @@ export default function Index() {
                   payload: { imageUri, messageText: param.message },
                 });
               }
-              param.data = mergeMessageData(param.data, { clientMediaJobId });
+              param.data = mergeMessageData(param.data, {
+                clientMediaJobId,
+                storageProvider: "cloudflare",
+                mediaSchemaVersion: 2,
+              });
               param.customType = "client_media_processing_image";
             }
 
@@ -4456,13 +5580,16 @@ export default function Index() {
                         photo: CameraCapturedPicture,
                         message: string,
                         allPhotosData?: {
-                          photo: CameraCapturedPicture;
+                          photo: SelectedMediaItem;
                           pin?: Pin;
                           message: string;
+                          voiceFileUri?: string;
+                          voiceDurationMillis?: number;
                         }[],
+                        voiceFileUri?: string,
+                        voiceDurationMillis?: number,
                       ) => {
                         router.back();
-                        // Multi-photo mode: upload all photos
                         if (allPhotosData && allPhotosData.length > 0) {
                           const galleryId = `gallery_${Date.now()}_${Math.random()
                             .toString(16)
@@ -4470,21 +5597,34 @@ export default function Index() {
 
                           try {
                             const uploadPromises = allPhotosData.map(
-                              (photoData) =>
-                                uploadSinglePhoto(
-                                  photoData.photo,
-                                  photoData.pin,
-                                  photoData.message,
-                                  photoData.message || photoData.pin
-                                    ? undefined
-                                    : galleryId,
-                                ),
+                              (itemData) => {
+                                const isVideo =
+                                  itemData.photo.mediaType === "video";
+                                const hasCaption =
+                                  !!itemData.message || !!itemData.pin;
+
+                                if (isVideo) {
+                                  return uploadSingleVideo(
+                                    itemData.photo,
+                                    itemData.message || undefined,
+                                    hasCaption ? undefined : galleryId,
+                                  );
+                                }
+                                return uploadSinglePhoto(
+                                  itemData.photo,
+                                  itemData.pin,
+                                  itemData.message,
+                                  hasCaption ? undefined : galleryId,
+                                  itemData.voiceFileUri,
+                                  itemData.voiceDurationMillis,
+                                );
+                              },
                             );
 
                             await Promise.all(uploadPromises);
                           } catch (error) {
                             Logger.error(
-                              "[Channel] Failed to upload photo in multi-photo mode",
+                              "[Channel] Failed to upload media in multi-photo mode",
                               error,
                             );
                           }
@@ -4493,6 +5633,8 @@ export default function Index() {
                           setPin(pin);
                           setPhoto(photo);
                           setMessagePhoto(message);
+                          setVoiceFileUri(voiceFileUri);
+                          setVoiceDurationMillis(voiceDurationMillis);
                         }
                       },
                     };
@@ -4511,28 +5653,38 @@ export default function Index() {
               return;
             } else if (type === "choose_photo") {
               const ImagePicker = require("expo-image-picker");
+              setIsLoadingFromPhotoLibrary(true);
               try {
                 const isMultiImageEnabled = getFeatureFlag(
                   "ENABLE_UPLOAD_MULTI_IMAGE_FLOW",
                 );
                 const result = await ImagePicker.launchImageLibraryAsync({
-                  mediaTypes: ImagePicker.MediaTypeOptions.Images,
+                  mediaTypes: isMultiImageEnabled
+                    ? ["images", "videos"]
+                    : ImagePicker.MediaTypeOptions.Images,
                   quality: Platform.OS === "ios" ? 0.05 : 0.3,
-                  base64: true,
+                  base64: !isMultiImageEnabled,
                   allowsEditing: false,
                   allowsMultipleSelection: isMultiImageEnabled,
                   selectionLimit: isMultiImageEnabled ? 10 : 1,
                 });
                 if (result.canceled || !result.assets?.length) {
+                  setIsLoadingFromPhotoLibrary(false);
                   return;
                 }
-                const selectedPhotos: CameraCapturedPicture[] =
-                  result.assets.map((asset: any) => ({
+                const selectedMedias: SelectedMediaItem[] = result.assets.map(
+                  (asset: any) => ({
                     uri: asset.uri,
                     width: asset.width,
                     height: asset.height,
                     base64: asset.base64,
-                  }));
+                    mediaType:
+                      asset.type === "video"
+                        ? ("video" as const)
+                        : ("photo" as const),
+                    duration: asset.duration,
+                  }),
+                );
                 setChannel({
                   id: id as string,
                   idFromNotiffication: null,
@@ -4543,38 +5695,91 @@ export default function Index() {
                     try {
                       return {
                         ...prev,
-                        selectedPhotos,
+                        selectedPhotos: selectedMedias,
                         currentPhotoIndex: 0,
                         onSendPressed: async (
                           pin: Pin,
                           photo: CameraCapturedPicture,
                           message: string,
                           allPhotosData?: {
-                            photo: CameraCapturedPicture;
+                            photo: SelectedMediaItem;
                             pin?: Pin;
                             message: string;
+                            voiceFileUri?: string;
+                            voiceDurationMillis?: number;
                           }[],
+                          voiceFileUri?: string,
+                          voiceDurationMillis?: number,
                         ) => {
                           router.back();
-                          // Multi-photo mode: upload all photos
                           if (allPhotosData && allPhotosData.length > 0) {
-                            // Generate galleryId for grouping photos without message
                             const galleryId = `gallery_${Date.now()}_${Math.random().toString(16).slice(2)}`;
-                            for (const photoData of allPhotosData) {
+
+                            const galleryItems = allPhotosData.filter(
+                              (pd) => !pd.message && !pd.pin,
+                            );
+                            const individualItems = allPhotosData.filter(
+                              (pd) => pd.message || pd.pin,
+                            );
+
+                            const galleryPhotos = galleryItems
+                              .filter((pd) => pd.photo.mediaType !== "video")
+                              .map((pd) => pd.photo);
+                            const galleryVideos = galleryItems.filter(
+                              (pd) => pd.photo.mediaType === "video",
+                            );
+
+                            if (galleryPhotos.length > 0) {
                               try {
-                                await uploadSinglePhoto(
-                                  photoData.photo,
-                                  photoData.pin,
-                                  photoData.message,
-                                  // Only pass galleryId if photo has no message (for grouping)
-                                  // Photos with message will be displayed separately
-                                  photoData.message || photoData.pin
-                                    ? undefined
-                                    : galleryId,
+                                await uploadGalleryPhotos(
+                                  galleryPhotos,
+                                  galleryId,
                                 );
                               } catch (error) {
                                 Logger.error(
-                                  "[Channel] Failed to upload photo in multi-photo mode",
+                                  "[Channel] Cloudflare gallery upload failed",
+                                  error instanceof Error
+                                    ? error
+                                    : new Error(String(error)),
+                                );
+                              }
+                            }
+
+                            for (const gVideo of galleryVideos) {
+                              try {
+                                await uploadSingleVideo(
+                                  gVideo.photo,
+                                  undefined,
+                                  galleryId,
+                                );
+                              } catch (error) {
+                                Logger.error(
+                                  "[Channel] Failed to upload gallery video",
+                                  error,
+                                );
+                              }
+                            }
+
+                            for (const item of individualItems) {
+                              try {
+                                if (item.photo.mediaType === "video") {
+                                  await uploadSingleVideo(
+                                    item.photo,
+                                    item.message,
+                                  );
+                                } else {
+                                  await uploadSinglePhoto(
+                                    item.photo,
+                                    item.pin,
+                                    item.message,
+                                    undefined,
+                                    item.voiceFileUri,
+                                    item.voiceDurationMillis,
+                                  );
+                                }
+                              } catch (error) {
+                                Logger.error(
+                                  "[Channel] Failed to upload media in multi-photo mode",
                                   error,
                                 );
                               }
@@ -4584,6 +5789,8 @@ export default function Index() {
                             setPin(pin);
                             setPhoto(photo);
                             setMessagePhoto(message);
+                            setVoiceFileUri(voiceFileUri);
+                            setVoiceDurationMillis(voiceDurationMillis);
                           }
                         },
                       };
@@ -4602,7 +5809,9 @@ export default function Index() {
                     fromLibrary: "true",
                   },
                 });
+                setIsLoadingFromPhotoLibrary(false);
               } catch (error) {
+                setIsLoadingFromPhotoLibrary(false);
                 Logger.error(
                   "[Channel] Failed to pick image from library",
                   error,
@@ -4656,7 +5865,9 @@ export default function Index() {
         />
       </AnimatedKeyboardAvoidingView>
       {!!fileMessage &&
-        (getFileType(fileMessage.type || "") === "image" ? (
+        (getFileType(fileMessage.type || "") === "image" ||
+        (getFileType(fileMessage.type || "") === "video" &&
+          galleryImages.length > 0) ? (
           (() => {
             const fileMessageData = fileMessage.data
               ? (jsonParseWithFallback(fileMessage.data, {}) as Record<
@@ -4664,9 +5875,14 @@ export default function Index() {
                   unknown
                 >)
               : {};
+            const fileMediaType =
+              getFileType(fileMessage.type || "") === "video"
+                ? ("video" as const)
+                : ("image" as const);
             return (
               <CustomImagePreviewModal
                 imageUri={fileMessage.url}
+                mediaType={fileMediaType}
                 senderName={fileMessage.sender?.nickname || "Unknown"}
                 timestamp={fileMessage.createdAt}
                 pin={fileMessageData.pin as Pin | undefined}
@@ -4681,6 +5897,8 @@ export default function Index() {
                 onClose={() => {
                   setFileMessage(null);
                   setGalleryImages([]);
+                  setGalleryVideoUrls([]);
+                  setGalleryPlaybackUrls({});
                 }}
                 fileMessage={fileMessage}
                 channel={channel}
@@ -4688,6 +5906,8 @@ export default function Index() {
                   setFileMessage(updatedMessage);
                 }}
                 galleryImages={galleryImages}
+                galleryVideoUrls={galleryVideoUrls}
+                galleryPlaybackUrls={galleryPlaybackUrls}
               />
             );
           })()
@@ -4720,9 +5940,8 @@ export default function Index() {
       {(isUploadingAttachment ||
         isTransitioningTask ||
         isLoadingAppVersions ||
-        isBlockingSitewalkCompression) && (
-        <LoadingIndicator mode="light" overlay />
-      )}
+        isBlockingSitewalkCompression ||
+        isLoadingFromPhotoLibrary) && <LoadingIndicator mode="light" overlay />}
     </>
   );
 }

@@ -1,5 +1,7 @@
 import React, { useContext } from "react";
+import { View } from "react-native";
 
+import { Ionicons } from "@expo/vector-icons";
 import { useLocalization, useSendbirdChat } from "@sendbird/uikit-react-native";
 import {
   Box,
@@ -16,6 +18,7 @@ import { GroupChannelContexts } from "@/local_packages/uikit-react-native/src/do
 import { TypingIndicatorType } from "@/local_packages/uikit-react-native/src/types";
 import { generateGroupChannelTitle } from "@/utils";
 
+import { tailwindColors } from "@/constants/Colors";
 import type { GroupChannelProps } from "@/local_packages/uikit-react-native/src/domain/groupChannel/types";
 
 const isPublicGroupChannel = (channelData?: string): boolean => {
@@ -86,19 +89,20 @@ const CustomGroupChannelHeader = ({
       clearTitleMargin
       title={
         <Box style={styles.titleContainer}>
-          {shouldShowPublicGroupAvatar ? (
-            <CustomSendBirdAvatar
-              name={publicGroupAvatarName}
-              size={34}
-              containerStyle={styles.avatarGroup}
-            />
-          ) : (
-            <ChannelCover
-              channel={channel}
-              size={34}
-              containerStyle={styles.avatarGroup}
-            />
-          )}
+          <View style={styles.avatarGroup}>
+            {shouldShowPublicGroupAvatar ? (
+              <CustomSendBirdAvatar name={publicGroupAvatarName} size={34} />
+            ) : (
+              <ChannelCover channel={channel} size={34} />
+            )}
+            {isPublicGroup && (
+              <View style={styles.publicBadgeContainer}>
+                <View style={styles.publicBadge}>
+                  <Ionicons name="megaphone" size={10} color="#FFFFFF" />
+                </View>
+              </View>
+            )}
+          </View>
           <Box flexShrink={1} alignItems="flex-start">
             <Header.Title h2>{title}</Header.Title>
             {renderSubtitle()}
@@ -123,9 +127,30 @@ const styles = createStyleSheet({
   },
   avatarGroup: {
     marginEnd: 8,
+    position: "relative",
   },
   subtitle: {
     marginTop: 2,
+  },
+  publicBadgeContainer: {
+    position: "absolute",
+    left: -10,
+    bottom: -4,
+    zIndex: 10,
+    width: 16,
+    height: 16,
+    borderRadius: 999,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#FFFFFF",
+  },
+  publicBadge: {
+    width: 13,
+    height: 13,
+    borderRadius: 999,
+    backgroundColor: tailwindColors.badge.goldBadge,
+    alignItems: "center",
+    justifyContent: "center",
   },
 });
 

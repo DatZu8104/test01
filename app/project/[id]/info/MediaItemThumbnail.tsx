@@ -66,6 +66,8 @@ const MediaItemThumbnail = ({
           source={{ uri: item.thumbnail_url }}
           style={{ width: thumbnailSize, height: thumbnailSize }}
           contentFit="cover"
+          objectKey={item.object_key}
+          sourceType={item.type === "image" ? "photo" : "media"}
         />
 
         {/* Black overlay for images */}

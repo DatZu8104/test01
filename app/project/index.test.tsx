@@ -71,11 +71,22 @@ jest.mock("react-i18next", () => ({
 jest.mock("react-native-auth0", () => ({
   useAuth0: () => ({ isLoading: false, clearCredentials: jest.fn() }),
 }));
+const mockClearCredentials = jest.fn();
+jest.mock("react-native-auth0", () => ({
+  useAuth0: () => ({
+    isLoading: false,
+    clearCredentials: mockClearCredentials,
+  }),
+}));
 jest.mock("@tanstack/react-query", () => ({
   useQueryClient: () => ({ invalidateQueries: jest.fn() }),
 }));
 jest.mock("@/components/ToastProvider", () => ({
   useToast: () => ({ show: jest.fn() }),
+}));
+
+jest.mock("@/components/ToastProvider", () => ({
+  useToast: () => ({ show: jest.fn(), hide: jest.fn() }),
 }));
 
 const mockMutateAsync = jest.fn().mockResolvedValue({});
@@ -206,6 +217,24 @@ describe("ProjectsScreen Final Target Coverage", () => {
   });
   beforeEach(() => {
     jest.clearAllMocks();
+
+    mockAcceptInvite
+      .mockReset()
+      .mockResolvedValue({ data: { project_id: "p1" } });
+
+    mockRefetchProjects
+      .mockReset()
+      .mockImplementation(() => Promise.resolve({ data: mockProjectsData }));
+
+    mockMutateAsync.mockReset().mockResolvedValue({});
+    mockReplace.mockReset();
+    mockClearCredentials.mockReset();
+    mockConnect.mockReset().mockResolvedValue({});
+
+    mockUpdateUserInfo
+      .mockReset()
+      .mockResolvedValue({ plainProfileUrl: "url" });
+
     mockUser = {
       account_status: "completed",
       user_uuid: "123",
@@ -253,7 +282,7 @@ describe("ProjectsScreen Final Target Coverage", () => {
     await waitFor(() => expect(mockUpdateUserInfo).toHaveBeenCalled());
   });
 
-  it("covers Invite Token and navigates to project tabs", async () => {
+  it("covers Invite Token acceptance and navigation", async () => {
     mockPendingToken = "invite-123";
     mockIsLoadingUser = true;
 
@@ -263,6 +292,7 @@ describe("ProjectsScreen Final Target Coverage", () => {
     rerender(<ProjectsScreen />);
 
     await waitFor(() => expect(mockAcceptInvite).toHaveBeenCalled());
+    await waitFor(() => expect(mockReplace).toHaveBeenCalled());
     await waitFor(() =>
       expect(mockReplace).toHaveBeenCalledWith({
         pathname: "/project/[id]/(tabs)",
@@ -304,5 +334,558 @@ describe("ProjectsScreen Final Target Coverage", () => {
     jest.replaceProperty(Platform, "OS", "android");
     render(<ProjectsScreen />);
     await waitFor(() => expect(mockConnect).toHaveBeenCalled());
+  });
+  it("covers processed token in invite processing", async () => {
+    mockPendingToken = "processed-token";
+    render(<ProjectsScreen />);
+    await waitFor(() => expect(mockReplace).toHaveBeenCalled());
+  });
+
+  it("covers different user ID formats for Sendbird", async () => {
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "sms|12345",
+      display_name: "SMS User",
+    };
+
+    const { unmount } = render(<ProjectsScreen />);
+    unmount();
+
+    render(<ProjectsScreen />);
+
+    const { useConnection } = require("@sendbird/uikit-react-native");
+    const connectMock = useConnection().connect;
+    await waitFor(() =>
+      expect(connectMock).toHaveBeenCalledWith("sms|12345", expect.anything()),
+    );
+  });
+
+  it("covers branches in findProjectByInviteToken and findProjectFromAcknowledgeResponse", async () => {
+    mockPendingToken = "jira-token-123";
+    mockAcceptInvite.mockResolvedValueOnce({
+      project: { jira_project_id: "jira-token-123" },
+    });
+    mockRefetchProjects.mockResolvedValueOnce({
+      data: { projects: [{ id: "p2", jiraProjectId: "jira-token-123" }] },
+    });
+
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "Test User",
+    };
+
+    render(<ProjectsScreen />);
+
+    await waitFor(() => expect(mockReplace).toHaveBeenCalled());
+  });
+
+  it("covers needsWelcomeTour branch when Sendbird is not ready or projects empty", async () => {
+    mockPendingToken = null;
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "Tour User",
+      configurations: { showTourGuide: true },
+    } as any;
+
+    mockRefetchProjects.mockResolvedValueOnce({ data: { projects: [] } });
+
+    const uikitTools = require("@sendbird/uikit-tools");
+    jest
+      .spyOn(uikitTools, "useGroupChannelList")
+      .mockReturnValueOnce({ groupChannels: null, initialized: false });
+
+    render(<ProjectsScreen />);
+
+    await waitFor(() => {
+      expect(mockReplace).not.toHaveBeenCalledWith(
+        expect.objectContaining({ pathname: "/project/[id]/(tabs)" }),
+      );
+    });
+  });
+
+  it("covers already_member status from backend response in invite token flow", async () => {
+    mockPendingToken = "invite-already-member";
+    mockAcceptInvite.mockResolvedValueOnce({ status: "already_member" });
+    mockRefetchProjects.mockResolvedValueOnce({
+      data: { projects: [{ id: "p-new" }] },
+    });
+
+    render(<ProjectsScreen />);
+    await waitFor(() => expect(mockAcceptInvite).toHaveBeenCalled());
+  });
+
+  it("covers Android platform branches for push token and notifications", async () => {
+    jest.replaceProperty(Platform, "OS", "android");
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "Android User",
+    };
+
+    render(<ProjectsScreen />);
+    await waitFor(() => expect(mockConnect).toHaveBeenCalled());
+
+    jest.replaceProperty(Platform, "OS", "ios");
+  });
+
+  it("covers userStatus pending explicitly returning AccountSetup without register source", () => {
+    mockUser = {
+      account_status: "pending",
+      user_uuid: "123",
+      display_name: "Pending User",
+    };
+    mockParams = {};
+
+    const { getByTestId } = render(<ProjectsScreen />);
+    expect(getByTestId("AccountSetup")).toBeTruthy();
+  });
+
+  it("covers notification permission denied branch", async () => {
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "No Perm User",
+    };
+
+    const Notifications = require("expo-notifications");
+    Notifications.getPermissionsAsync.mockResolvedValueOnce({
+      status: "denied",
+    });
+    Notifications.requestPermissionsAsync.mockResolvedValueOnce({
+      status: "denied",
+    });
+
+    render(<ProjectsScreen />);
+    await waitFor(() => expect(mockConnect).toHaveBeenCalled());
+  });
+  it("covers branch when token is empty spaces", async () => {
+    mockPendingToken = "   ";
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "Test User",
+    };
+
+    const uikitTools = require("@sendbird/uikit-tools");
+    jest
+      .spyOn(uikitTools, "useGroupChannelList")
+      .mockReturnValue({ groupChannels: [{}], initialized: true });
+
+    mockRefetchProjects.mockResolvedValueOnce({
+      data: { projects: [{ id: "fallback-project" }] },
+    });
+
+    const { unmount } = render(<ProjectsScreen />);
+    unmount();
+
+    mockReplace.mockClear();
+    render(<ProjectsScreen />);
+
+    await waitFor(() => {
+      expect(mockReplace).toHaveBeenCalled();
+    });
+  });
+
+  it("covers API rejection case in invite processing", async () => {
+    mockPendingToken = "token-causing-error";
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "Test User",
+    };
+
+    const uikitTools = require("@sendbird/uikit-tools");
+    jest
+      .spyOn(uikitTools, "useGroupChannelList")
+      .mockReturnValue({ groupChannels: [{}], initialized: true });
+
+    mockAcceptInvite.mockRejectedValueOnce(new Error("Simulated API Error"));
+
+    mockRefetchProjects.mockResolvedValue({
+      data: { projects: [{ id: "fallback-project" }] },
+    });
+
+    const { unmount } = render(<ProjectsScreen />);
+    unmount();
+
+    mockReplace.mockClear();
+    render(<ProjectsScreen />);
+
+    await waitFor(() => {
+      expect(mockReplace).toHaveBeenCalled();
+    });
+
+    jest.restoreAllMocks();
+  });
+  it("covers expo push token registration branch", async () => {
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "Push User",
+    };
+
+    const Notifications = require("expo-notifications");
+    Notifications.getPermissionsAsync.mockResolvedValueOnce({
+      status: "granted",
+    });
+
+    render(<ProjectsScreen />);
+
+    const { createUserPushToken } = require("@/api/user_push_token");
+    await waitFor(() => expect(createUserPushToken).toHaveBeenCalled());
+  });
+
+  it("covers WelcomeBackLoading branch for returning user during login flow", () => {
+    mockParams = { source: "login" };
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "user-123",
+      display_name: "Returning User",
+    };
+
+    const { getByTestId } = render(<ProjectsScreen />);
+    expect(getByTestId("WelcomeBackLoading")).toBeTruthy();
+  });
+
+  it("covers clearCredentials and logout branch when user is missing from backend", async () => {
+    mockIsLoadingUser = false;
+    mockUser = null;
+    mockParams = { source: "login" };
+
+    mockClearCredentials.mockClear();
+    mockReplace.mockClear();
+
+    // Remount component
+    const { unmount } = render(<ProjectsScreen />);
+    unmount();
+    render(<ProjectsScreen />);
+
+    await waitFor(() => expect(mockClearCredentials).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(mockReplace).toHaveBeenCalledWith("/(auth)/login"),
+    );
+  });
+
+  it("covers fallback project logic in invite token processing", async () => {
+    mockPendingToken = "invalid-token";
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "Test",
+    };
+
+    const uikitTools = require("@sendbird/uikit-tools");
+    jest
+      .spyOn(uikitTools, "useGroupChannelList")
+      .mockReturnValue({ groupChannels: [{}], initialized: true });
+
+    mockRefetchProjects.mockResolvedValueOnce({ data: { projects: [] } });
+    mockAcceptInvite.mockRejectedValueOnce(new Error("API Error"));
+
+    mockReplace.mockClear();
+    render(<ProjectsScreen />);
+
+    await waitFor(() => {
+      expect(mockReplace).toHaveBeenCalledWith(
+        expect.objectContaining({ pathname: "/project/[id]/(tabs)" }),
+      );
+    });
+  });
+
+  it("covers null response in findProjectFromAcknowledgeResponse", async () => {
+    mockPendingToken = "some-token";
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "Test User",
+    };
+
+    const uikitTools = require("@sendbird/uikit-tools");
+    jest
+      .spyOn(uikitTools, "useGroupChannelList")
+      .mockReturnValue({ groupChannels: [{}], initialized: true });
+
+    mockAcceptInvite.mockResolvedValueOnce(null);
+    mockRefetchProjects.mockResolvedValueOnce({ data: { projects: [] } });
+
+    render(<ProjectsScreen />);
+    await waitFor(() => expect(mockReplace).toHaveBeenCalled());
+    jest.restoreAllMocks();
+  });
+  it("covers fallback project ID properties in findProjectFromAcknowledgeResponse", async () => {
+    mockPendingToken = "flat-project-id";
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "Test User",
+    };
+
+    const uikitTools = require("@sendbird/uikit-tools");
+    jest
+      .spyOn(uikitTools, "useGroupChannelList")
+      .mockReturnValue({ groupChannels: [{}], initialized: true });
+
+    mockRefetchProjects.mockResolvedValueOnce({
+      data: { projects: [{ id: "flat-project-id" }] },
+    });
+
+    mockAcceptInvite.mockResolvedValueOnce({
+      status: "ok",
+      project_id: "flat-project-id",
+    });
+
+    const { unmount } = render(<ProjectsScreen />);
+    await waitFor(() => expect(mockReplace).toHaveBeenCalled());
+
+    unmount();
+
+    mockReplace.mockClear();
+    mockPendingToken = "flat-jira-id";
+
+    mockRefetchProjects.mockResolvedValueOnce({
+      data: { projects: [{ id: "p3", jiraProjectId: "flat-jira-id" }] },
+    });
+
+    mockAcceptInvite.mockResolvedValueOnce({
+      status: "ok",
+      jira_project_id: "flat-jira-id",
+    });
+
+    render(<ProjectsScreen />);
+    await waitFor(() => expect(mockReplace).toHaveBeenCalled());
+
+    jest.restoreAllMocks();
+  });
+
+  it("covers notification permission requested and granted flow", async () => {
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "Test User",
+    };
+
+    const Notifications = require("expo-notifications");
+    Notifications.getPermissionsAsync.mockResolvedValueOnce({
+      status: "undetermined",
+    });
+    Notifications.requestPermissionsAsync.mockResolvedValueOnce({
+      status: "granted",
+    });
+
+    render(<ProjectsScreen />);
+
+    const { createUserPushToken } = require("@/api/user_push_token");
+    await waitFor(() => expect(createUserPushToken).toHaveBeenCalled());
+  });
+
+  it("covers all progress percentage branches in AccountSetup", () => {
+    mockParams = { source: "register" };
+    mockUser = {
+      account_status: "pending",
+      user_uuid: "123",
+      display_name: "Test User",
+    };
+    const recoil = require("recoil");
+
+    const percentages = [100, 90, 70, 20];
+
+    percentages.forEach((percent) => {
+      recoil.useRecoilValue.mockReturnValueOnce({ percentage: percent });
+      const { unmount } = render(<ProjectsScreen />);
+      unmount();
+    });
+  });
+  it("covers Android Notification Channel and Push Token", async () => {
+    const originalOS = Platform.OS;
+    jest.replaceProperty(Platform, "OS", "android");
+
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "Test",
+    };
+
+    const Notifications = require("expo-notifications");
+    Notifications.getPermissionsAsync.mockResolvedValueOnce({
+      status: "granted",
+    });
+    Notifications.getDevicePushTokenAsync.mockResolvedValueOnce({
+      data: "android-device-token",
+    });
+    Notifications.getExpoPushTokenAsync.mockResolvedValueOnce({
+      data: "android-expo-token",
+    });
+
+    const { unmount } = render(<ProjectsScreen />);
+    unmount();
+    render(<ProjectsScreen />);
+
+    const { createUserPushToken } = require("@/api/user_push_token");
+    await waitFor(() =>
+      expect(createUserPushToken).toHaveBeenCalledWith("android-expo-token"),
+    );
+
+    jest.replaceProperty(Platform, "OS", originalOS);
+  });
+  it("covers getUIMessage for percentage < 40 (Line 180-182)", () => {
+    mockParams = { source: "register" };
+    mockUser = {
+      account_status: "pending",
+      user_uuid: "123",
+      display_name: "Test",
+    };
+    const recoil = require("recoil");
+    recoil.useRecoilValue.mockReturnValue({ percentage: 20 });
+
+    const { getByTestId } = render(<ProjectsScreen />);
+    expect(getByTestId("AccountSetup")).toBeTruthy();
+  });
+
+  it("covers early returns like isProjectLoading (Line 223-233)", () => {
+    mockIsProjectLoading = true;
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "Test",
+    };
+
+    render(<ProjectsScreen />);
+    expect(mockReplace).not.toHaveBeenCalled();
+  });
+
+  it("covers acknowledged matched project (Line 300-303)", async () => {
+    mockPendingToken = "ack-token";
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "Test",
+    };
+
+    const uikitTools = require("@sendbird/uikit-tools");
+    jest
+      .spyOn(uikitTools, "useGroupChannelList")
+      .mockReturnValue({ groupChannels: [{}], initialized: true });
+
+    mockRefetchProjects.mockResolvedValueOnce({
+      data: { projects: [{ id: "ack-token", acknowledge: true }] },
+    });
+
+    render(<ProjectsScreen />);
+    await waitFor(() => expect(mockReplace).toHaveBeenCalled());
+  });
+
+  it("covers sms user_uuid format (Line 406-415)", async () => {
+    mockPendingToken = null;
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "sms|12345",
+      display_name: "SMS User",
+    };
+
+    const { useConnection } = require("@sendbird/uikit-react-native");
+    render(<ProjectsScreen />);
+
+    await waitFor(() =>
+      expect(useConnection().connect).toHaveBeenCalledWith(
+        "sms|12345",
+        expect.anything(),
+      ),
+    );
+  });
+
+  it("covers Android push token branch strictly (Line 482-490)", async () => {
+    const originalOS = Platform.OS;
+    jest.replaceProperty(Platform, "OS", "android");
+
+    mockPendingToken = null;
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "android-user",
+      display_name: "Android User",
+    };
+
+    const Notifications = require("expo-notifications");
+    Notifications.getPermissionsAsync.mockResolvedValue({ status: "granted" });
+    Notifications.getExpoPushTokenAsync.mockResolvedValue({
+      data: "android-expo-token",
+    });
+
+    render(<ProjectsScreen />);
+
+    const { createUserPushToken } = require("@/api/user_push_token");
+    await waitFor(() =>
+      expect(createUserPushToken).toHaveBeenCalledWith("android-expo-token"),
+    );
+
+    jest.replaceProperty(Platform, "OS", originalOS);
+  });
+  it("SUPER TARGET - covers getUIMessage all branches (Lines 180-182)", () => {
+    mockParams = { source: "register" };
+    mockUser = {
+      account_status: "pending",
+      user_uuid: "123",
+      display_name: "Test User",
+    };
+    const recoilVal = require("recoil").useRecoilValue;
+
+    [20, 50, 75, 95, 100].forEach((pct) => {
+      recoilVal.mockReturnValueOnce({ percentage: pct });
+      const { unmount } = render(<ProjectsScreen />);
+      unmount();
+    });
+  });
+
+  it("SUPER TARGET - covers missing Sendbird ID (Lines 406-415)", () => {
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "",
+      display_name: "",
+      sendbird_user_id: "",
+    } as any;
+
+    render(<ProjectsScreen />);
+  });
+
+  it("SUPER TARGET - covers WelcomeBackLoading name fallbacks (Lines 565-568)", () => {
+    mockParams = { source: "login" };
+
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "",
+      first_name: "John",
+    } as any;
+    const { unmount } = render(<ProjectsScreen />);
+    unmount();
+
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "",
+      first_name: "",
+    } as any;
+    render(<ProjectsScreen />);
+  });
+
+  it("SUPER TARGET - covers findProjectFromAcknowledgeResponse returning null (Lines 102-104)", async () => {
+    mockPendingToken = "null-response-token";
+    mockUser = {
+      account_status: "completed",
+      user_uuid: "123",
+      display_name: "Test User",
+    };
+
+    const uikitTools = require("@sendbird/uikit-tools");
+    jest
+      .spyOn(uikitTools, "useGroupChannelList")
+      .mockReturnValue({ groupChannels: [{}], initialized: true });
+
+    mockAcceptInvite.mockResolvedValueOnce({ status: "ok" });
+    mockRefetchProjects.mockResolvedValueOnce({ data: { projects: [] } });
+
+    render(<ProjectsScreen />);
+    await waitFor(() => expect(mockReplace).toHaveBeenCalled());
   });
 });

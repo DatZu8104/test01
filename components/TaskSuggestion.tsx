@@ -1,4 +1,4 @@
-import { Pin } from "@/api/keyplans";
+import type { Pin } from "@/api/keyplans";
 import Logger from "@/api/Logger";
 import type { Issue } from "@/api/task";
 import { useGetJiraCustomField } from "@/hooks/react-query/useGetJiraCustomField";
@@ -26,6 +26,7 @@ import {
   View,
 } from "react-native";
 import { useSetRecoilState } from "recoil";
+import AudioPlayer from "./AudioPlayer";
 import CustomCheckBox from "./CustomCheckBox";
 import CustomImagePreviewModal from "./CustomImagePreviewModal";
 import { Avatar, AvatarImage } from "./ui/avatar";
@@ -127,10 +128,18 @@ const TaskSuggestion = ({
 
   // Check if this suggestion has an image (from camera photo with caption)
   const imageUrl = suggestion?.thumbnail_url || suggestion?.photo_url;
+  console.log("SuggestionData: ", suggestion);
+
   const hasImage = !!imageUrl;
   // Check if this suggestion has a pin (from camera photo with pin)
   const pinData = suggestion?.pin as Pin | undefined;
   const hasPin = !!pinData;
+  // Check if this suggestion has a voice file (from camera photo with voice caption)
+  const voiceFileUri = suggestion?.voiceFileUri as string | undefined;
+  const voiceDurationMillis = suggestion?.voiceDurationMillis as
+    | number
+    | undefined;
+  const hasVoiceFile = !!voiceFileUri;
 
   return (
     <VStack className="w-full overflow-hidden">
@@ -192,6 +201,13 @@ const TaskSuggestion = ({
             {messageText}
             {isEdited && tChat("channelMessage.editedPostfix", " (edited)")}
           </Text>
+          {/* Voice playback if voice file exists */}
+          {hasVoiceFile && (
+            <Box className="mt-2">
+              <Box className="h-[1px] bg-[#00000020] my-1" />
+              <AudioPlayer audioUrl={voiceFileUri} />
+            </Box>
+          )}
         </Box>
       )}
 

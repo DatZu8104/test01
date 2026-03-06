@@ -1,6 +1,9 @@
+import Logger from "@/api/Logger";
+import { getViewUrlCached } from "@/utils/viewUrlCache";
 import classNames from "classnames";
-import { Image, ImageProps, ImageStyle } from "expo-image";
-import { useState } from "react";
+import type { ImageProps, ImageStyle } from "expo-image";
+import { Image } from "expo-image";
+import { useEffect, useRef, useState } from "react";
 import { Dimensions } from "react-native";
 import { Box } from "./ui/box";
 import { HStack } from "./ui/hstack";
@@ -14,10 +17,26 @@ interface AsyncImageProps extends Omit<ImageProps, "source"> {
   heightPercentage?: number;
   style?: ImageStyle;
   fullSize?: boolean;
+  objectKey?: string;
+  sourceType?: "photo" | "media";
 }
 
-const AsyncImage = ({ source, ...props }: AsyncImageProps) => {
+const AsyncImage = ({
+  source,
+  objectKey,
+  sourceType,
+  ...props
+}: AsyncImageProps) => {
   const [isLoading, setIsLoading] = useState(true);
+  const [currentSource, setCurrentSource] = useState(source);
+  const hasRetried = useRef(false);
+
+  // Sync source prop changes (e.g., when parent re-renders with a new image)
+  useEffect(() => {
+    setCurrentSource(source);
+    hasRetried.current = false;
+    setIsLoading(true);
+  }, [JSON.stringify(source)]);
 
   if (props.widthPercentage) {
     props.style = {
@@ -33,13 +52,39 @@ const AsyncImage = ({ source, ...props }: AsyncImageProps) => {
     };
   }
 
+  const handleError = () => {
+    if (!objectKey || !sourceType || hasRetried.current) {
+      setIsLoading(false);
+      return;
+    }
+
+    hasRetried.current = true;
+
+    getViewUrlCached(objectKey, sourceType)
+      .then((response) => {
+        if (response.url) {
+          setCurrentSource({ uri: response.url });
+        } else {
+          setIsLoading(false);
+        }
+      })
+      .catch((error) => {
+        Logger.error(
+          `[AsyncImage] Failed to refresh presigned URL for ${objectKey}`,
+          error,
+        );
+        setIsLoading(false);
+      });
+  };
+
   return (
     <Box className={props.className}>
       <Image
         cachePolicy="memory-disk"
         style={{ flex: 1, width: "100%" }}
-        source={source}
+        source={currentSource}
         onLoadEnd={() => setIsLoading(false)}
+        onError={handleError}
         {...props}
       />
       {isLoading && (

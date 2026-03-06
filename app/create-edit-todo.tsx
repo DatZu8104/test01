@@ -107,7 +107,7 @@ import { useAuth0 } from "react-native-auth0";
 import { ScrollView } from "react-native-gesture-handler";
 import Pdf from "react-native-pdf";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useRecoilState } from "recoil";
+import { useRecoilState, useRecoilValue } from "recoil";
 import * as yup from "yup";
 
 import Logger from "@/api/Logger";
@@ -118,10 +118,11 @@ import PopoverInput from "@/components/PopoverInput";
 import { Divider } from "@/components/ui/divider";
 import useGetCurrentUser from "@/hooks/react-query/useGetCurrentUser";
 import { useGetJiraCustomField } from "@/hooks/react-query/useGetJiraCustomField";
-import useGetProjects from "@/hooks/react-query/useGetProjects";
+import useGetProjectsPaginated from "@/hooks/react-query/useGetProjectsPaginated";
 import useGetUsers from "@/hooks/useGetUsers";
 import useTaskCompletionHelpers from "@/hooks/useTaskCompletionHelpers";
 import { ZoomableImageView } from "@/local_packages/uikit-react-native/src/components/FileViewer/FileViewerContent";
+import { loadedProjectsState } from "@/recoil/projectState";
 import { isAdmin, isSuperAdmin } from "@/utils/roles";
 import {
   makeGetTaskExternalAssigneeCustomField,
@@ -404,8 +405,34 @@ const CreateTodo = ({
   const [selectedKeyplan, setSelectedKeyplan] = useState<Keyplan | null>(null);
   const { user: auth0User } = useAuth0();
   const { data: user, isLoading: isCurrentUserLoading } = useGetCurrentUser();
-  const { data } = useGetProjects();
-  const projects = data?.projects || [];
+
+  // Use loaded projects from Recoil + paginated query for loading more if needed
+  const loadedProjects = useRecoilValue(loadedProjectsState);
+  const {
+    data: projectsPaginatedData,
+    fetchNextPage,
+    hasNextPage,
+    isFetchingNextPage,
+  } = useGetProjectsPaginated();
+
+  const projects = useMemo(() => {
+    const paginatedProjects =
+      projectsPaginatedData?.pages?.flatMap((page) => page.projects) ?? [];
+    const allProjects = [...loadedProjects.projects, ...paginatedProjects];
+    const seen = new Set<string>();
+    return allProjects.filter((project) => {
+      if (seen.has(project.id)) return false;
+      seen.add(project.id);
+      return true;
+    });
+  }, [loadedProjects.projects, projectsPaginatedData?.pages]);
+
+  const handleLoadMoreProjects = useCallback(() => {
+    if (hasNextPage && !isFetchingNextPage) {
+      fetchNextPage();
+    }
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage]);
+
   const createPinMutation = useCreatePin();
   const updatePinMutation = useUpdatePin();
   const { data: taskPinsData } = useGetPinsByTaskId(taskId as string);
@@ -1511,8 +1538,11 @@ const CreateTodo = ({
                 scrollEnabled
                 horizontal
                 data={projects}
+                keyExtractor={(item) => item.id}
                 showsHorizontalScrollIndicator={false}
                 overScrollMode="always"
+                onEndReached={handleLoadMoreProjects}
+                onEndReachedThreshold={0.5}
                 style={{
                   flex: 1,
                   marginTop: -24,
@@ -1554,6 +1584,13 @@ const CreateTodo = ({
                     </TouchableOpacity>
                   );
                 }}
+                ListFooterComponent={
+                  isFetchingNextPage ? (
+                    <Box className="justify-center items-center px-2 h-12">
+                      <LoadingIndicator size={24} hideOverlay />
+                    </Box>
+                  ) : null
+                }
               />
             </HStack>
             <Box className="py-1">

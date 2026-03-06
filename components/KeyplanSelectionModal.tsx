@@ -1,4 +1,4 @@
-import { Keyplan } from "@/api/keyplans";
+import type { Keyplan } from "@/api/keyplans";
 import AsyncImage from "@/components/AsyncImage";
 import Input from "@/components/Input";
 import SafeAreaViewWrapper from "@/components/SafeAreaViewWrapper";
@@ -135,6 +135,8 @@ const KeyplanSelectionModal = ({
                       widthPercentage={0.42}
                       source={{ uri: item.item.thumbnail }}
                       contentFit="fill"
+                      objectKey={item.item.object_key}
+                      sourceType="photo"
                     />
                     <VStack className="flex-row items-center gap-2 mt-2">
                       <Icon as={MapPin} size="sm" className="flex-shrink-0" />

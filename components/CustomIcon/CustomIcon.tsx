@@ -21,7 +21,11 @@ export type IconName =
   | "arrow-right"
   | "chevrons-up-down"
   | "trash-2"
-  | "filter-active";
+  | "filter-active"
+  | "camera-plus"
+  | "mic"
+  | "square"
+  | "images";
 
 type Props = {
   name: IconName;
@@ -51,6 +55,10 @@ const ICON_MAPS: Record<IconName, string> = {
   "arrow-right": require("./icons/arrow-right.svg"),
   "trash-2": require("./icons/trash-2.svg"),
   "filter-active": require("./icons/filter-active.svg"),
+  "camera-plus": require("./icons/camera-plus.svg"),
+  mic: require("./icons/mic.svg"),
+  square: require("./icons/square.svg"),
+  images: require("./icons/images.svg"),
 };
 
 const CustomIcon = ({ name, size, color }: Props) => {

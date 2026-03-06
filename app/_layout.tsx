@@ -10,6 +10,7 @@ import { useFonts } from "expo-font";
 import * as NavigationBar from "expo-navigation-bar";
 import * as Notifications from "expo-notifications";
 import { Stack } from "expo-router";
+import { ShareIntentProvider } from "expo-share-intent";
 import * as SplashScreen from "expo-splash-screen";
 import { useContext, useEffect, useLayoutEffect } from "react";
 import { Platform, Text, TextInput } from "react-native";
@@ -26,6 +27,7 @@ import ErrorInfoScreen from "./error-send-bird";
 import ErrorBoundary from "@/components/ErrorBoundary";
 import ExportReadyModal from "@/components/ExportReadyModal";
 import LogoutHandler from "@/components/LogoutHandler";
+import ShareIntentRouteObserver from "@/components/share/ShareIntentRouteObserver";
 import { ToastProvider } from "@/components/ToastProvider";
 import { AUTH_CLIENT_ID, AUTH_DOMAIN } from "@/constants/token";
 import { mmkvPersister } from "@/factory/queryPersister";
@@ -37,6 +39,7 @@ import { Logger } from "@/local_packages/uikit-utils/src/shared/logger";
 import { chatState } from "@/recoil/chatState";
 import { projectInvitationState } from "@/recoil/projectInvitationState";
 import { taskState } from "@/recoil/taskState";
+import "@/utils/notificationService";
 import * as Sentry from "@sentry/react-native";
 import { QueryClient } from "@tanstack/react-query";
 import { PersistQueryClientProvider } from "@tanstack/react-query-persist-client";
@@ -48,7 +51,6 @@ import {
   configureReanimatedLogger,
   ReanimatedLogLevel,
 } from "react-native-reanimated";
-
 if (__DEV__) {
   require("../reactotronconfig");
 }
@@ -98,14 +100,6 @@ cssInterop(Image, {
   className: "style",
 });
 
-Notifications.setNotificationHandler({
-  handleNotification: async () => ({
-    shouldShowAlert: true,
-    shouldPlaySound: true,
-    shouldSetBadge: true,
-  }),
-});
-
 // Prevent the splash screen from auto-hiding before asset loading is complete.
 SplashScreen.preventAutoHideAsync();
 
@@ -133,6 +127,85 @@ const NotificationListener = () => {
 
   // Initialize language sync
   useAppLanguage();
+
+  // Handle incoming notifications to set up grouping and deep linking
+  useEffect(() => {
+    // Set handler that intercepts notifications BEFORE they are displayed
+    Notifications.setNotificationHandler({
+      handleNotification: async (notification) => {
+        // === DEBUG: Log notification payload ===
+        // console.log("=== NOTIFICATION RECEIVED ===");
+        // console.log("📦 NOTIFICATION PAYLOAD:");
+        // console.log("  title:", notification.request.content.title);
+        // console.log("  body:", notification.request.content.body);
+
+        const data = notification.request.content.data;
+        let sendbirdData = data?.sendbird;
+
+        // Parse sendbird data
+        if (typeof sendbirdData === "string") {
+          try {
+            sendbirdData = JSON.parse(sendbirdData);
+          } catch (e) {}
+        }
+
+        // === DEBUG: Log data payload ===
+        // if (sendbirdData) {
+        //   console.log("📦 DATA PAYLOAD (sendbird):");
+        //   console.log("  push_title:", sendbirdData?.push_title);
+        //   console.log("  channel.name:", sendbirdData?.channel?.name);
+        //   console.log("  channel.channel_url:", sendbirdData?.channel?.channel_url);
+        //   console.log("  sender.name:", sendbirdData?.sender?.name);
+        //   console.log("  message:", sendbirdData?.message);
+        // }
+
+        // If this is a Sendbird notification with push_title but no title
+        if (sendbirdData?.channel?.channel_url) {
+          const pushTitle = sendbirdData?.push_title;
+          const originalTitle = notification.request.content.title;
+
+          // If title is missing but push_title exists, suppress original and create new
+          if (pushTitle && !originalTitle) {
+            // Schedule a new notification with the correct title
+            Notifications.scheduleNotificationAsync({
+              content: {
+                title: pushTitle,
+                body: notification.request.content.body,
+                data: notification.request.content.data,
+                sound: "default",
+              },
+              trigger: null,
+            });
+
+            // Suppress the original notification (no title)
+            return {
+              shouldShowAlert: false,
+              shouldPlaySound: false,
+              shouldSetBadge: true,
+            };
+          }
+
+          // Sendbird notification with title already set - show with grouping
+          return {
+            shouldShowAlert: true,
+            shouldPlaySound: true,
+            shouldSetBadge: true,
+            android: {
+              groupKey: sendbirdData.channel.channel_url,
+              channelId: "chat-messages",
+            },
+          };
+        }
+
+        // Non-Sendbird notification - show normally
+        return {
+          shouldShowAlert: true,
+          shouldPlaySound: true,
+          shouldSetBadge: true,
+        };
+      },
+    });
+  }, []);
 
   useEffect(() => {
     // Android only works with the useLastNotificationResponse hook if the app is in the foreground
@@ -276,11 +349,21 @@ export default Sentry.wrap(function RootLayout() {
     NunitoExtraLight: require("../assets/fonts/Nunito-ExtraLight.ttf"),
     NunitoItalic: require("../assets/fonts/Nunito-Italic.ttf"),
     NunitoBoldItalic: require("../assets/fonts/Nunito-BoldItalic.ttf"),
+    // Font Chivo Mono
+    ChivoMono: require("../assets/fonts/ChivoMono-Regular.ttf"),
   });
 
   useEffect(() => {
     if (loaded) {
       SplashScreen.hideAsync();
+      if (Platform.OS === "android") {
+        Notifications.setNotificationChannelAsync("chat-messages", {
+          name: "Chat Messages",
+          importance: Notifications.AndroidImportance.MAX,
+          vibrationPattern: [0, 250, 250, 250],
+          lightColor: "#FF231F7C",
+        });
+      }
       configureReanimatedLogger({
         level: ReanimatedLogLevel.warn,
         strict: false,
@@ -356,33 +439,50 @@ export default Sentry.wrap(function RootLayout() {
         >
           <GluestackUIProvider mode={"light"}>
             <ErrorBoundary>
-              <RecoilRoot>
-                <ToastProvider>
-                  <NotificationListener />
-                  <LogoutHandler />
-                  <WebSocketProvider />
-                  <GestureHandlerRootView style={{ flex: 1 }}>
-                    <ActionSheetProvider>
-                      <Stack
-                        screenOptions={{
-                          headerShown: false,
-                          gestureEnabled: true,
-                        }}
-                      >
-                        <Stack.Screen name="(auth)" />
-                        <Stack.Screen name="onboard" />
-                        <Stack.Screen name="invite/[token]" />
-                        <Stack.Screen name="channel" />
-                        <Stack.Screen name="project" />
-                        <Stack.Screen name="create-edit-todo" />
-                        <Stack.Screen name="create-edit-todo-success" />
-                        <Stack.Screen name="search" />
-                      </Stack>
-                    </ActionSheetProvider>
-                  </GestureHandlerRootView>
-                  <ExportReadyModal />
-                </ToastProvider>
-              </RecoilRoot>
+              <ShareIntentProvider>
+                <RecoilRoot>
+                  <ShareIntentRouteObserver />
+                  <ToastProvider>
+                    <NotificationListener />
+                    <LogoutHandler />
+                    <WebSocketProvider />
+                    <GestureHandlerRootView style={{ flex: 1 }}>
+                      <ActionSheetProvider>
+                        <Stack
+                          screenOptions={{
+                            headerShown: false,
+                            gestureEnabled: true,
+                          }}
+                        >
+                          <Stack.Screen name="(auth)" />
+                          <Stack.Screen name="onboard" />
+                          <Stack.Screen name="invite/[token]" />
+                          <Stack.Screen name="channel" />
+                          <Stack.Screen name="project" />
+                          <Stack.Screen name="create-edit-todo" />
+                          <Stack.Screen name="create-edit-todo-success" />
+                          <Stack.Screen name="search" />
+                          <Stack.Screen
+                            name="share-intake"
+                            options={{
+                              headerShown: false,
+                              animation: "none",
+                            }}
+                          />
+                          <Stack.Screen
+                            name="share-annotate"
+                            options={{
+                              headerShown: false,
+                              animation: "none",
+                            }}
+                          />
+                        </Stack>
+                      </ActionSheetProvider>
+                    </GestureHandlerRootView>
+                    <ExportReadyModal />
+                  </ToastProvider>
+                </RecoilRoot>
+              </ShareIntentProvider>
             </ErrorBoundary>
           </GluestackUIProvider>
         </SendbirdUIKitContainer>

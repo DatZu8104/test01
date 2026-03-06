@@ -15,16 +15,15 @@ import {
 } from "@/components/ui/actionsheet";
 import { Box } from "@/components/ui/box";
 import { Button, ButtonText } from "@/components/ui/button";
-import { Heading } from "@/components/ui/heading";
 import { HStack } from "@/components/ui/hstack";
 import { CloseIcon, Icon, SearchIcon } from "@/components/ui/icon";
-import { Input, InputField, InputSlot } from "@/components/ui/input";
+import { Input, InputField } from "@/components/ui/input";
 import { Link, LinkText } from "@/components/ui/link";
 import { Switch } from "@/components/ui/switch";
 import { Text } from "@/components/ui/text";
 import { VStack } from "@/components/ui/vstack";
+import type { LanguageCode } from "@/constants/Languages";
 import {
-  LanguageCode,
   Languages as LanguagesList,
   normalizeLanguageFields,
 } from "@/constants/Languages";
@@ -34,21 +33,20 @@ import { languageState } from "@/recoil/languageAtom";
 import { projectState } from "@/recoil/projectState";
 import { taskState } from "@/recoil/taskState";
 import { performLogout } from "@/utils/logout";
-import { isInternal, Roles } from "@/utils/roles";
+import type { Roles } from "@/utils/roles";
+import { isInternal } from "@/utils/roles";
 import { AntDesign, Ionicons } from "@expo/vector-icons";
 import { useFocusEffect } from "@react-navigation/native";
-import {
-  FileType,
-  useConnection,
-  useSendbirdChat,
-} from "@sendbird/uikit-react-native";
+import type { FileType } from "@sendbird/uikit-react-native";
+import { useConnection, useSendbirdChat } from "@sendbird/uikit-react-native";
 import { useQueryClient } from "@tanstack/react-query";
 import classNames from "classnames";
-import { CameraType, CameraView, useCameraPermissions } from "expo-camera";
+import type { CameraType } from "expo-camera";
+import { CameraView, useCameraPermissions } from "expo-camera";
 import Constants from "expo-constants";
 import * as FileSystem from "expo-file-system";
 import * as ImagePicker from "expo-image-picker";
-import { useNavigation, useRouter } from "expo-router";
+import { useRouter } from "expo-router";
 import {
   Camera,
   CheckIcon,
@@ -101,22 +99,30 @@ const SettingsScreen = () => {
   const [displayName, setDisplayName] = useState<string | undefined>(
     currentUser?.nickname,
   );
-  const navigation = useNavigation();
+  const [editingDisplayName, setEditingDisplayName] = useState<string>("");
+  const [showDisplayNameSheet, setShowDisplayNameSheet] = useState(false);
   const insets = useSafeAreaInsets();
   const [showLanguageBottomSheet, setShowLanguageBottomSheet] = useState(false);
   const [preferenceTarget, setPreferenceTarget] = useState<
     "first" | "second" | "inApp" | null
   >(null);
-  const [file, setFile] = useState<FileType | null>(null);
-  // Check if a language is selected for the current preference target
+  // Tracks the highlighted (but not yet saved) selection for first/second preference
+  const [pendingLanguage, setPendingLanguage] = useState<LanguageCode | null>(
+    null,
+  );
+
   const isLanguageSelected = (language: {
     name: string;
     code: string;
   }): boolean => {
     if (preferenceTarget === "first") {
-      return selectedLanguage.messageLanguage === language.code;
+      return (
+        (pendingLanguage ?? selectedLanguage.messageLanguage) === language.code
+      );
     } else if (preferenceTarget === "second") {
-      return selectedLanguage.secondLanguage === language.code;
+      return (
+        (pendingLanguage ?? selectedLanguage.secondLanguage) === language.code
+      );
     } else if (preferenceTarget === "inApp") {
       return selectedLanguage.inAppLanguage === language.code;
     }
@@ -129,9 +135,7 @@ const SettingsScreen = () => {
     if (!languageCode) {
       return "--";
     }
-
     const language = LanguagesList.find((lang) => lang.code === languageCode);
-
     return language ? `${language.name} (${language.code})` : "--";
   };
 
@@ -171,14 +175,9 @@ const SettingsScreen = () => {
     }, [queryClient]),
   );
 
-  const uploadAvatar = async () => {
-    setIsActionSheetOpen(true);
-  };
-
   const [searchLanguage, setSearchLanguage] = useState<string | null>(null);
 
   const takePicture = async () => {
-    // Check if permission is denied
     if (permission?.status === "denied") {
       Alert.alert(
         tErrors("camera.permissionDenied"),
@@ -203,7 +202,6 @@ const SettingsScreen = () => {
         base64: true,
         quality: 0.1,
       });
-      setAvatarUri(photo?.uri);
 
       const fileInfo = await FileSystem.getInfoAsync(photo?.uri || "", {
         size: true,
@@ -214,14 +212,15 @@ const SettingsScreen = () => {
           ? "image/jpeg"
           : "image/png";
 
-      const file = {
+      const newFile = {
         uri: photo?.uri || "",
         name: "avatar.jpg",
         size: fileInfo.exists ? fileInfo.size : 0,
         type: fileType,
       } as unknown as FileType;
-      setFile(file);
+
       setShowCamera(false);
+      await saveAvatar(photo?.uri || "", newFile);
     } catch (error) {
       Alert.alert(tErrors("camera.captureFailed"), (error as Error).message);
       setShowCamera(false);
@@ -255,15 +254,22 @@ const SettingsScreen = () => {
         setIsActionSheetOpen(false);
         return;
       }
-      setAvatarUri(result.assets[0].uri);
-      const updateFile = {
-        uri: result.assets[0].uri,
-        name: result.assets[0].fileName,
-        size: result.assets[0].fileSize,
-        type: result.assets[0].mimeType,
+
+      const asset = result.assets[0];
+      if (!asset) {
+        setIsActionSheetOpen(false);
+        return;
+      }
+
+      const newFile = {
+        uri: asset.uri,
+        name: asset.fileName,
+        size: asset.fileSize,
+        type: asset.mimeType,
       } as FileType;
-      setFile(updateFile);
+
       setIsActionSheetOpen(false);
+      await saveAvatar(asset.uri, newFile);
     } catch (error) {
       Alert.alert(tErrors("camera.selectionFailed"), (error as Error).message);
       setIsActionSheetOpen(false);
@@ -288,6 +294,63 @@ const SettingsScreen = () => {
         tErrors("settings.cantOpenNotificationSettings"),
       );
       console.error(error);
+    }
+  };
+
+  // Auto-save avatar immediately after selection/capture
+  const saveAvatar = async (newAvatarUri: string, newFile: FileType) => {
+    setIsLoading(true);
+    try {
+      const updatedSendbirdUser = await updateCurrentUserInfo(
+        displayName,
+        newFile,
+      );
+      await updateUser({
+        display_name: displayName,
+        profile_url: updatedSendbirdUser.profileUrl,
+        configurations: { ...selectedLanguage },
+      });
+      setAvatarUri(newAvatarUri);
+      queryClient.invalidateQueries({ queryKey: ["currentUser"] });
+    } catch (error) {
+      Alert.alert(tErrors("general.error"), (error as Error).message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // Auto-save display name when confirmed in the edit bottom sheet
+  const saveDisplayNameChanges = async () => {
+    setShowDisplayNameSheet(false);
+    setIsLoading(true);
+    try {
+      await updateUser({
+        display_name: editingDisplayName,
+        profile_url: currentUser?.profileUrl,
+        configurations: { ...selectedLanguage },
+      });
+      setDisplayName(editingDisplayName);
+      queryClient.invalidateQueries({ queryKey: ["currentUser"] });
+    } catch (error) {
+      Alert.alert(tErrors("general.error"), (error as Error).message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // Auto-save language preferences whenever they change
+  const saveLanguagePreferences = async (
+    newLanguage: typeof selectedLanguage,
+  ) => {
+    try {
+      await updateUser({
+        display_name: displayName,
+        profile_url: currentUser?.profileUrl,
+        configurations: { ...newLanguage },
+      });
+      queryClient.invalidateQueries({ queryKey: ["currentUser"] });
+    } catch (error) {
+      Alert.alert(tErrors("general.error"), (error as Error).message);
     }
   };
 
@@ -333,9 +396,11 @@ const SettingsScreen = () => {
       },
     ]);
   };
+
   const toggleCameraFacing = () => {
     setFacing((current) => (current === "back" ? "front" : "back"));
   };
+
   const logout = async () => {
     try {
       setIsLoading(true);
@@ -355,9 +420,9 @@ const SettingsScreen = () => {
       setIsLoading(false);
     }
   };
+
   if (showPermisstion) {
     if (!permission) {
-      // Camera permissions are still loading.
       return <Box className="bg-background-white" />;
     }
 
@@ -445,99 +510,72 @@ const SettingsScreen = () => {
     );
   }
 
-  const handleSave = async () => {
-    setIsLoading(true);
-    try {
-      if (file) {
-        const user = await updateCurrentUserInfo(displayName, file);
-        await updateUser({
-          display_name: displayName,
-          profile_url: user.profileUrl,
-          configurations: {
-            ...selectedLanguage,
-          },
-        });
-      } else {
-        await updateUser({
-          display_name: displayName,
-          profile_url: currentUser?.profileUrl,
-          configurations: {
-            ...selectedLanguage,
-          },
-        });
-      }
-      Alert.alert(tErrors("general.success"), tErrors("account.updateSuccess"));
-    } catch (error) {
-      Alert.alert(tErrors("general.error"), (error as Error).message);
-    } finally {
-      setIsLoading(false);
-    }
-  };
+  // Full name from backend user data (first + last name)
+  const headerName = userInfo
+    ? `${userInfo.first_name ?? ""} ${userInfo.last_name ?? ""}`.trim() ||
+      userInfo.display_name
+    : displayName || currentUser?.nickname;
+
+  // Phone number from backend user data.
+  const phoneNumber = userInfo?.phone_number;
 
   return (
     <ScrollView showsVerticalScrollIndicator={false}>
       <SafeAreaView className="flex-1">
-        <VStack className="w-full bg-[#F2F1F1] m-6 mt-8">
-          <Heading size="2xl" className="text-black">
-            {t("settings.title")}
-          </Heading>
-        </VStack>
-        <VStack className="gap-y-4 bg-[#F6F6F6] w-full h-full flex items-center px-6 border-t border-solid border-t-[#D3D3D3]">
-          <TouchableOpacity onPress={uploadAvatar}>
-            <VStack className="items-center mt-8 mb-4">
-              <CustomAvatar
-                profileUrl={
-                  avatarUri ||
-                  currentUser?.profileUrl ||
-                  userInfo?.profile_url ||
-                  ""
-                }
-                userName={currentUser?.nickname || userInfo?.display_name || ""}
-                size="lg"
-                className="w-[150px] h-[150px] border border-gray-300 mb-4"
-              />
-
-              <Text className="text-typography-900 font-geistMedium text-base">
-                {t("settings.profile.editProfilePicture")}
-              </Text>
-            </VStack>
+        <VStack className="gap-y-4 w-full h-full flex items-center px-6 pt-8">
+          {/* Profile avatar — tap to change photo */}
+          <TouchableOpacity onPress={() => setIsActionSheetOpen(true)}>
+            <CustomAvatar
+              profileUrl={
+                avatarUri ||
+                currentUser?.profileUrl ||
+                userInfo?.profile_url ||
+                ""
+              }
+              userName={currentUser?.nickname || userInfo?.display_name || ""}
+              size="lg"
+              className="w-[150px] h-[150px] border border-gray-300"
+            />
           </TouchableOpacity>
-          <VStack className="gap-y-2 flex">
-            <Text className="text-typography-900 font-geistMedium">
-              {t("settings.profile.fullName")}
+
+          {/* Name and phone number */}
+          <VStack className="items-center mb-2 pt-4">
+            <Text className="text-typography-900 font-geistBold text-2xl">
+              {headerName}
             </Text>
-            <Input
-              className="border-[#D3D3D3] rounded-lg data-[focus=true]:border-[#D3D3D3] border border-solid w-full"
-              size="xl"
-              isReadOnly
-            >
-              <InputField
-                placeholder={t("settings.profile.fullName")}
-                className="text-typography-900 text-base font-geist bg-[#F2F1F1]"
-                value={
-                  currentUser?.userId.includes("sms|")
-                    ? currentUser?.nickname
-                    : currentUser?.userId
-                }
-              />
-            </Input>
+            {phoneNumber ? (
+              <Text className="text-typography-500 text-md mt-0.5">
+                {phoneNumber}
+              </Text>
+            ) : // TODO: Phone number placeholder — userInfo.phone_number is currently
+            // unavailable. Uncomment the line below once the API returns it.
+            // <Text className="text-typography-500 text-sm mt-0.5">—</Text>
+            null}
           </VStack>
-          <VStack className="gap-y-2">
+
+          {/* Display Name — tappable row that opens the edit sheet */}
+          <VStack className="gap-y-2 w-full">
             <Text className="text-typography-900 font-geistMedium">
               {t("settings.profile.displayName")}
             </Text>
-            <Input
-              className="border-[#D3D3D3] rounded-lg data-[focus=true]:border-[#D3D3D3] border border-solid w-full"
-              size="xl"
+            <TouchableOpacity
+              onPress={() => {
+                setEditingDisplayName(
+                  displayName || currentUser?.nickname || "",
+                );
+                setShowDisplayNameSheet(true);
+              }}
             >
-              <InputField
-                placeholder={t("settings.profile.displayName")}
-                className="text-black text-md bg-[#FFF]"
-                value={displayName}
-                onChangeText={(text: string) => setDisplayName(text)}
-              />
-            </Input>
+              <Box className="flex flex-row items-center justify-between w-full border-[#D3D3D3] border border-solid rounded-xl bg-white px-3 py-3">
+                <Text className="text-typography-900 font-geist">
+                  {displayName || currentUser?.nickname || "--"}
+                </Text>
+                <Icon as={ChevronRightIcon} className="text-typography-600" />
+              </Box>
+            </TouchableOpacity>
           </VStack>
+
+          {/* Language section */}
           <VStack className="gap-y-2 w-full">
             <Text className="text-typography-900 font-geistMedium">
               {t("settings.language.title")}
@@ -548,7 +586,7 @@ const SettingsScreen = () => {
                 setShowLanguageBottomSheet(true);
               }}
             >
-              <Box className="flex flex-column justify-between w-full border-[#D3D3D3] border border-solid rounded-lg bg-[#FFF] px-3 py-2.5 ">
+              <Box className="flex flex-column justify-between w-full border-[#D3D3D3] border border-solid rounded-xl bg-[#FFF] px-3 py-2.5 ">
                 <Box className="flex flex-row items-center justify-between w-full">
                   <Box className="flex flex-row items-center gap-x-2">
                     <Icon as={Languages} className="text-typography-900" />
@@ -572,7 +610,7 @@ const SettingsScreen = () => {
                 </Box>
               </Box>
             </TouchableOpacity>
-            <Box className="flex flex-column justify-between w-full border-[#D3D3D3] border border-solid rounded-lg bg-[#FFF] px-3 py-2.5 mt-1">
+            <Box className="flex flex-column justify-between w-full border-[#D3D3D3] border border-solid rounded-xl bg-[#FFF] px-3 py-2.5 mt-1">
               <Box className="flex flex-row items-center justify-between w-full pb-2">
                 <Box className="flex flex-row items-center gap-x-2">
                   <Icon as={Mic} />
@@ -581,13 +619,16 @@ const SettingsScreen = () => {
                   </Text>
                 </Box>
                 <Switch
+                  size="sm"
                   value={selectedLanguage.voiceLanguage}
-                  onValueChange={(value) =>
-                    setSelectedLanguage({
+                  onValueChange={(value) => {
+                    const newLang = {
                       ...selectedLanguage,
                       voiceLanguage: value,
-                    })
-                  }
+                    };
+                    setSelectedLanguage(newLang);
+                    saveLanguagePreferences(newLang);
+                  }}
                   trackColor={{ false: "#E5E5E5", true: "#0DA6F2" }}
                   thumbColor="#FBFBFB"
                   ios_backgroundColor="#E5E5E5"
@@ -601,14 +642,21 @@ const SettingsScreen = () => {
                   </Text>
                 </Box>
                 <Switch
+                  size="sm"
                   value={!!selectedLanguage.messageLanguage}
-                  onValueChange={(value) =>
-                    setSelectedLanguage({
+                  onValueChange={(value) => {
+                    const newLang = {
                       ...selectedLanguage,
-                      messageLanguage: value ? "en" : null,
-                      secondLanguage: value ? "zh-CN" : null,
-                    })
-                  }
+                      messageLanguage: (value
+                        ? "en"
+                        : null) as LanguageCode | null,
+                      secondLanguage: (value
+                        ? "zh-CN"
+                        : null) as LanguageCode | null,
+                    };
+                    setSelectedLanguage(newLang);
+                    saveLanguagePreferences(newLang);
+                  }}
                   trackColor={{ false: "#E5E5E5", true: "#0DA6F2" }}
                   thumbColor="#FBFBFB"
                   ios_backgroundColor="#E5E5E5"
@@ -618,6 +666,7 @@ const SettingsScreen = () => {
                 <>
                   <TouchableOpacity
                     onPress={() => {
+                      setPendingLanguage(selectedLanguage.messageLanguage);
                       setPreferenceTarget("first");
                       setShowLanguageBottomSheet(true);
                     }}
@@ -645,6 +694,7 @@ const SettingsScreen = () => {
                   </TouchableOpacity>
                   <TouchableOpacity
                     onPress={() => {
+                      setPendingLanguage(selectedLanguage.secondLanguage);
                       setPreferenceTarget("second");
                       setShowLanguageBottomSheet(true);
                     }}
@@ -674,30 +724,26 @@ const SettingsScreen = () => {
               )}
             </Box>
           </VStack>
+
+          {/* Permissions section (replaces Notification settings) */}
           <TouchableOpacity
             onPress={openSystemNotificationSettings}
             className="w-full"
           >
             <VStack className="gap-y-2">
               <Text className="text-typography-900 font-geistMedium">
-                {t("settings.notifications")}
+                Permissions
               </Text>
-              <Input
-                className="border-[#D3D3D3] border border-solid rounded-lg data-[focus=true]:border-[#D3D3D3] w-full"
-                size="xl"
-                isReadOnly
-                pointerEvents="none"
-              >
-                <InputField
-                  className="text-black text-md"
-                  value={t("settings.notificationSettings")}
-                />
-                <InputSlot className="mr-2">
-                  <Icon as={ChevronRightIcon} className="text-typography-600" />
-                </InputSlot>
-              </Input>
+              <Box className="flex flex-row items-center justify-between w-full border-[#D3D3D3] border border-solid rounded-xl bg-white px-3 py-3">
+                <Text className="text-typography-900 font-geist">
+                  Permissions settings
+                </Text>
+                <Icon as={ChevronRightIcon} className="text-typography-600" />
+              </Box>
             </VStack>
           </TouchableOpacity>
+
+          {/* Feature flags — do not modify this logic */}
           {isInternal((user as { role?: Roles })?.role ?? []) && (
             <TouchableOpacity
               onPress={() => router.push("/project/[id]/feature-flags")}
@@ -707,7 +753,7 @@ const SettingsScreen = () => {
                 <Text className="text-typography-900 font-geistMedium">
                   Developer
                 </Text>
-                <Box className="flex flex-row items-center justify-between w-full border-[#D3D3D3] border border-solid rounded-lg bg-[#FFF] px-3 py-2.5">
+                <Box className="flex flex-row items-center justify-between w-full border-[#D3D3D3] border border-solid rounded-xl bg-[#FFF] px-3 py-2.5">
                   <Box className="flex flex-row items-center gap-x-2">
                     <Icon as={Flag} className="text-typography-900" />
                     <Text className="text-typography-900 font-geist">
@@ -719,20 +765,11 @@ const SettingsScreen = () => {
               </VStack>
             </TouchableOpacity>
           )}
-          <VStack className="w-full flex flex-row gap-x-8 items-center justify-center mt-4">
+
+          {/* Logout */}
+          <Box className="w-full items-center mt-4">
             <Button
-              size="md"
-              variant="solid"
-              action="primary"
-              disabled={isLoading}
-              onPress={handleSave}
-            >
-              <ButtonText className="text-white">
-                {t("settings.save")}
-              </ButtonText>
-            </Button>
-            <Button
-              className="bg-white rounded-lg"
+              className="bg-white rounded-xl"
               variant="outline"
               action="negative"
               disabled={isLoading}
@@ -742,7 +779,8 @@ const SettingsScreen = () => {
                 {t("settings.logout")}
               </ButtonText>
             </Button>
-          </VStack>
+          </Box>
+
           <VStack className="w-full items-center justify-center mt-4">
             <Text className="text-typography-900">
               {t("settings.appVersion")}
@@ -761,7 +799,7 @@ const SettingsScreen = () => {
             </Link>
           </VStack>
           <Button
-            className="rounded-lg"
+            className="rounded-xl"
             variant="solid"
             action="negative"
             disabled={isLoading}
@@ -775,6 +813,7 @@ const SettingsScreen = () => {
           </Button>
         </VStack>
 
+        {/* Photo action sheet */}
         <Actionsheet
           isOpen={isActionSheetOpen}
           onClose={() => setIsActionSheetOpen(false)}
@@ -806,6 +845,63 @@ const SettingsScreen = () => {
             </ActionsheetItem>
           </ActionsheetContent>
         </Actionsheet>
+
+        {/* Display Name edit bottom sheet */}
+        <Modal
+          style={{ width: width, height: height }}
+          animationType="slide"
+          visible={showDisplayNameSheet}
+          onRequestClose={() => setShowDisplayNameSheet(false)}
+          className="flex-1"
+        >
+          <Container
+            as={Box}
+            style={{
+              width: width,
+              height: height,
+              paddingTop: insets.top,
+            }}
+            className="bg-[#F6F6F6] z-50"
+          >
+            <VStack className="gap-4">
+              <HStack className="relative justify-center items-center">
+                <TouchableOpacity
+                  className="absolute left-0"
+                  onPress={() => setShowDisplayNameSheet(false)}
+                >
+                  <Text className="color-tertiary-0" size="lg">
+                    {t("settings.actions.cancel")}
+                  </Text>
+                </TouchableOpacity>
+                <Text className="text-typography-900" size="xl">
+                  {t("settings.profile.displayName")}
+                </Text>
+                <TouchableOpacity
+                  className="absolute right-0"
+                  onPress={saveDisplayNameChanges}
+                >
+                  <Text className="color-tertiary-0" size="lg">
+                    {t("settings.save")}
+                  </Text>
+                </TouchableOpacity>
+              </HStack>
+            </VStack>
+            <Input
+              className="border-[#D3D3D3] rounded-xl data-[focus=true]:border-[#D3D3D3] border border-solid w-full mt-6"
+              size="xl"
+            >
+              <InputField
+                placeholder={t("settings.profile.displayName")}
+                className="text-black text-md bg-[#FFF]"
+                value={editingDisplayName}
+                onChangeText={(text: string) => setEditingDisplayName(text)}
+                autoFocus
+              />
+            </Input>
+          </Container>
+        </Modal>
+
+        {/* Language selection bottom sheet */}
         <Modal
           style={{ width: width, height: height }}
           animationType="slide"
@@ -832,6 +928,7 @@ const SettingsScreen = () => {
                   onPress={() => {
                     setShowLanguageBottomSheet(false);
                     setPreferenceTarget(null);
+                    setPendingLanguage(null);
                   }}
                 >
                   <Text className="color-tertiary-0" size="lg">
@@ -841,6 +938,30 @@ const SettingsScreen = () => {
                 <Text className="text-typography-900" size="xl">
                   {t("settings.languageSheet.title")}
                 </Text>
+                {(preferenceTarget === "first" ||
+                  preferenceTarget === "second") && (
+                  <TouchableOpacity
+                    className="absolute right-0"
+                    onPress={() => {
+                      if (!pendingLanguage) return;
+                      const newLang = {
+                        ...selectedLanguage,
+                        ...(preferenceTarget === "first"
+                          ? { messageLanguage: pendingLanguage }
+                          : { secondLanguage: pendingLanguage }),
+                      };
+                      setSelectedLanguage(newLang);
+                      saveLanguagePreferences(newLang);
+                      setShowLanguageBottomSheet(false);
+                      setPreferenceTarget(null);
+                      setPendingLanguage(null);
+                    }}
+                  >
+                    <Text className="color-tertiary-0" size="lg">
+                      {t("settings.save")}
+                    </Text>
+                  </TouchableOpacity>
+                )}
               </HStack>
               <Text className="text-typography-500 text-sm">
                 {t("settings.languageSheet.description")}
@@ -848,7 +969,7 @@ const SettingsScreen = () => {
             </VStack>
             <Box>
               <InputCustom
-                className="my-4 text-lg bg-[#EDEDED] rounded-lg"
+                className="my-4 text-lg bg-[#EDEDED] rounded-xl"
                 placeholder={t("search.placeholder")}
                 size="lg"
                 icon={SearchIcon}
@@ -864,7 +985,7 @@ const SettingsScreen = () => {
                 {t("settings.languageSheet.suggested")}
               </Text>
             )}
-            <Box className="bg-white rounded-lg px-3 py-2">
+            <Box className="bg-white rounded-xl px-3 py-2">
               {LanguagesList.filter((language) =>
                 language.name
                   .toLowerCase()
@@ -872,24 +993,22 @@ const SettingsScreen = () => {
               ).map((language, index) => (
                 <TouchableOpacity
                   onPress={() => {
-                    if (preferenceTarget === "first") {
-                      setSelectedLanguage({
-                        ...selectedLanguage,
-                        messageLanguage: language.code,
-                      });
-                    } else if (preferenceTarget === "second") {
-                      setSelectedLanguage({
-                        ...selectedLanguage,
-                        secondLanguage: language.code,
-                      });
+                    if (
+                      preferenceTarget === "first" ||
+                      preferenceTarget === "second"
+                    ) {
+                      // Just stage the selection — Save button commits it
+                      setPendingLanguage(language.code as LanguageCode);
                     } else if (preferenceTarget === "inApp") {
-                      setSelectedLanguage({
+                      const newLang = {
                         ...selectedLanguage,
-                        inAppLanguage: language.code,
-                      });
+                        inAppLanguage: language.code as LanguageCode,
+                      };
+                      setSelectedLanguage(newLang);
+                      saveLanguagePreferences(newLang);
+                      setPreferenceTarget(null);
+                      setShowLanguageBottomSheet(false);
                     }
-                    setPreferenceTarget(null);
-                    setShowLanguageBottomSheet(false);
                   }}
                   className={`flex flex-row items-center justify-between py-3 ${
                     index > 0 ? "border-t border-gray-200" : ""

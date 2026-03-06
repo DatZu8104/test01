@@ -1,7 +1,7 @@
-import { Keyplan } from "@/api/keyplans";
+import type { Keyplan } from "@/api/keyplans";
 import type { SearchPhoto } from "@/api/search";
 import * as api from "@/api/search";
-import { Issue } from "@/api/task";
+import type { Issue } from "@/api/task";
 import { getUserByProjectId, type User as UserType } from "@/api/user";
 import type { MediaItem } from "@/app/project/[id]/info/MediaItemThumbnail";
 import MediaPreviewModal from "@/app/project/[id]/info/MediaPreviewModal";
@@ -279,6 +279,8 @@ export const ThumbnailSelector = (props: {
                     widthPercentage={0.42}
                     source={{ uri: item.item.thumbnail }}
                     contentFit="fill"
+                    objectKey={item.item.object_key}
+                    sourceType="photo"
                   />
                   <VStack className="flex-row items-center gap-1">
                     <Icon as={MapPin} size="sm" />
